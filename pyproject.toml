@@ -52,6 +52,9 @@ usgs_maps = "usgs_maps.cli:cli"
 [project.entry-points."dvue.plugins"]
 usgs_maps = "usgs_maps.readers:register_readers"
 
+[tool.setuptools.packages.find]
+include = ["usgs_maps*"]
+
 [tool.setuptools_scm]
 write_to = "usgs_maps/_version.py"
 fallback_version = "0.0.0"
