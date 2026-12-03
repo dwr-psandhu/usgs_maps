@@ -11,7 +11,6 @@ Reads the saved catalog (``usgs_db/usgs_sites_catalog.csv``) built by
 from __future__ import annotations
 
 import argparse
-import asyncio
 import logging
 from functools import lru_cache
 
@@ -61,12 +60,38 @@ def _shared_ui_catalog():
     return catalog, dvue_catalog, reader
 
 
-def main():
+def make_usgs_app():
+    """App factory: serve a loading shell now, build the explorer after connect.
+
+    Nothing is stored per request, and the manager's data work runs in a worker
+    thread (see :mod:`dvue.deferred`).  There is no in-memory session registry:
+    reusing a page built for another Document is unsafe under Panel 1.11, and an
+    entry per cookie-less Azure ping would leak a whole dashboard each.
+    """
     import cartopy.crs as ccrs
-    import panel as pn
-    import panel_material_ui as pmui
     from dvue.dataui import DataUI
-    from dvue.session_persistence import install_session_handler, SessionManager
+    from dvue.deferred import serve_shell_first
+
+    def build_ui(manager):
+        return DataUI(
+            manager,
+            crs=ccrs.PlateCarree(),
+            station_id_column="site_no",
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        )
+
+    serve_shell_first(
+        "USGS NWIS Map Explorer",
+        build_usgs_manager,
+        build_ui,
+        prepare_message="Loading saved USGS station and series metadata...",
+        build_message="Building the station table, map, and plot controls...",
+    )
+
+
+def main():
+    import panel as pn
+    from dvue.session_persistence import health_patterns, install_session_handler
 
     parser = argparse.ArgumentParser(
         description="USGS NWIS Map Explorer — Panel server",
@@ -92,92 +117,13 @@ def main():
     )
     logger.info("Prebuilding shared USGS station catalog …")
     _shared_ui_catalog()
-    crs_cartopy = ccrs.PlateCarree()
     install_session_handler(cookie_name="usgs_user_id")
-    session_mgr = SessionManager(cookie_name="usgs_user_id", persist=False)
-
-    def make_app():
-        user_id = session_mgr.current_user_id
-        reg_key = session_mgr.make_reg_key(user_id, "usgs")
-        entry = session_mgr.get_entry(reg_key)
-        if entry:
-            template = entry["template"]
-            ui = entry["ui"]
-
-            def _reattach():
-                ui.setup_location_sync()
-                ui.setup_url_sync()
-
-            pn.state.onload(_reattach)
-            template.servable()
-            return
-
-        loading_status = pn.pane.Markdown(
-            "**Loading saved USGS station and series metadata...**",
-            sizing_mode="stretch_width",
-            align="center",
-        )
-        main_panel = pn.Column(
-            pn.indicators.LoadingSpinner(value=True, color="primary", size=50),
-            loading_status,
-            sizing_mode="stretch_both",
-            align="center",
-        )
-        sidebar_panel = pn.Column(
-            pn.indicators.LoadingSpinner(value=True, color="primary", size=50),
-        )
-        template = pmui.Page(
-            title="USGS NWIS Map Explorer",
-            sidebar=[sidebar_panel],
-            main=[main_panel],
-            sidebar_width=400,
-            sidebar_open=False,
-            sidebar_variant="auto",
-        )
-
-        async def _load_app():
-            try:
-                await asyncio.sleep(0)
-                loading_status.object = (
-                    "**Preparing the USGS catalog and available time ranges...**"
-                )
-                await asyncio.sleep(0)
-                mgr = build_usgs_manager()
-                loading_status.object = (
-                    "**Building the station table, map, and plot controls...**"
-                )
-                await asyncio.sleep(0)
-                ui = DataUI(
-                    mgr,
-                    crs=crs_cartopy,
-                    station_id_column="site_no",
-                    initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
-                )
-                ui_page = ui.create_view(title="USGS NWIS Map Explorer")
-                sidebar_panel.objects = list(ui_page.sidebar)
-                main_panel.objects = list(ui_page.main)
-                template.header = list(ui_page.header)
-                ui_page.sidebar, ui_page.main, ui_page.header = [], [], []
-                if user_id:
-                    session_mgr.set_entry(
-                        reg_key,
-                        {"template": template, "ui": ui, "main_panel": main_panel},
-                    )
-            except Exception:
-                import traceback
-
-                logger.error("_load_app failed:\n%s", traceback.format_exc())
-                main_panel.objects = [
-                    pn.pane.Markdown(
-                        "## Error loading application\n\nCheck the server logs."
-                    )
-                ]
-
-        pn.state.onload(_load_app)
-        template.servable()
 
     pn.serve(
-        {"usgs-map-explorer": make_app},
+        {"usgs-map-explorer": make_usgs_app},
+        # /health is a plain Tornado route (no session); point the Azure health
+        # check path at it so pings never build the app.
+        extra_patterns=health_patterns("/health"),
         address=args.address,
         port=args.port,
         show=not args.no_show,
