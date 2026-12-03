@@ -60,6 +60,23 @@ def _shared_ui_catalog():
     return catalog, dvue_catalog, reader
 
 
+_SESSION_MANAGER = None
+
+
+def _session_manager():
+    """The per-process store of each browser's saved UI state (cookie `usgs_user_id`)."""
+    global _SESSION_MANAGER
+    if _SESSION_MANAGER is None:
+        from pathlib import Path
+        from dvue.session_persistence import SessionManager
+
+        _SESSION_MANAGER = SessionManager(
+            cookie_name="usgs_user_id",
+            cache_dir=Path(__file__).parent / ".session_cache",
+            persist=True,
+        )
+    return _SESSION_MANAGER
+
 def make_usgs_app():
     """App factory: serve a loading shell now, build the explorer after connect.
 
@@ -86,6 +103,7 @@ def make_usgs_app():
         build_ui,
         prepare_message="Loading saved USGS station and series metadata...",
         build_message="Building the station table, map, and plot controls...",
+        session=_session_manager(),
     )
 
 

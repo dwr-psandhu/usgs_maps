@@ -1,5 +1,6 @@
 # Byte-compiled / cache
 __pycache__/
+.session_cache/
 *.py[cod]
 *.egg-info/
 .eggs/
