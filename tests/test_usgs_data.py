@@ -15,13 +15,21 @@ def test_to_pacific_naive():
     assert out[0] == pd.Timestamp("2023-12-31 16:00")
 
 
-def test_find_value_column():
-    df = pd.DataFrame(columns=["00060", "00060_cd"])
-    assert usgs._find_value_column(df, "00060") == "00060"
-    df2 = pd.DataFrame(columns=["00060_Mean", "00060_Mean_cd"])
-    assert usgs._find_value_column(df2, "00060") == "00060_Mean"
-    df3 = pd.DataFrame(columns=["00065_cd"])
-    assert usgs._find_value_column(df3, "00060") is None
+def test_daily_time_window():
+    assert usgs._daily_time_window("2024-01-01", pd.Timestamp("2024-01-10 13:00")) == (
+        "2024-01-01/2024-01-10"
+    )
+
+
+def test_continuous_time_window_converts_pacific_to_utc():
+    # PST is UTC-8; a date-only end is extended to cover the whole day
+    assert usgs._continuous_time_window("2024-01-01", "2024-01-02") == (
+        "2024-01-01T08:00:00Z/2024-01-03T07:59:59Z"
+    )
+    # an explicit end time is kept as given
+    assert usgs._continuous_time_window(
+        pd.Timestamp("2024-07-01 12:00"), pd.Timestamp("2024-07-01 18:30")
+    ) == "2024-07-01T19:00:00Z/2024-07-02T01:30:00Z"  # PDT is UTC-7
 
 
 def test_read_station_data_caches(data_reader):

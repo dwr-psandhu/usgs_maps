@@ -49,7 +49,7 @@ def version_cmd():
 )
 @click.option(
     "--site-type", "site_types", multiple=True,
-    help="NWIS siteType filter (repeatable, e.g. ST for streams).",
+    help="Site type code filter (repeatable, e.g. ST for streams).",
 )
 @click.option("--start", default=None, help="Series download start (YYYY-MM-DD).")
 @click.option("--end", default=None, help="Series download end (YYYY-MM-DD).")

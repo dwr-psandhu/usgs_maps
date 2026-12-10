@@ -117,34 +117,119 @@ class TestCatalogProtection:
         assert len(actual) == 3
 
     def test_dropped_response_is_retried(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
+
         monkeypatch.setattr(usgs, "CATALOG_QUERY_RETRY_DELAY", 0)
         calls = []
 
-        class FakeNwis:
-            @staticmethod
-            def get_info(**kwargs):
-                calls.append(1)
-                if len(calls) < 3:
-                    raise ConnectionError("Response ended prematurely")
-                return pd.DataFrame({"site_no": ["1"]}), None
+        def fake_get_combined_metadata(**kwargs):
+            calls.append(kwargs)
+            if len(calls) < 3:
+                raise ConnectionError("Response ended prematurely")
+            return pd.DataFrame({"monitoring_location_number": ["1"]}), None
 
-        out = reader._fetch_site_catalog(FakeNwis, ["00060"], None, stateCd="ca")
+        monkeypatch.setattr(waterdata, "get_combined_metadata", fake_get_combined_metadata)
+
+        out = reader._fetch_site_catalog(["00060"], None, state="CA")
 
         assert len(calls) == 3
-        assert list(out["site_no"]) == ["1"]
+        assert list(out["monitoring_location_number"]) == ["1"]
 
     def test_gives_up_after_all_attempts(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
+
         monkeypatch.setattr(usgs, "CATALOG_QUERY_RETRY_DELAY", 0)
         calls = []
 
-        class FakeNwis:
-            @staticmethod
-            def get_info(**kwargs):
-                calls.append(1)
-                raise ConnectionError("Response ended prematurely")
+        def fake_get_combined_metadata(**kwargs):
+            calls.append(1)
+            raise ConnectionError("Response ended prematurely")
 
-        assert reader._fetch_site_catalog(FakeNwis, ["00060"], None, stateCd="ca") is None
+        monkeypatch.setattr(waterdata, "get_combined_metadata", fake_get_combined_metadata)
+
+        assert reader._fetch_site_catalog(["00060"], None, state="CA") is None
         assert len(calls) == usgs.CATALOG_QUERY_ATTEMPTS
+
+    def test_query_arguments(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
+
+        seen = {}
+
+        def fake_get_combined_metadata(**kwargs):
+            seen.update(kwargs)
+            return pd.DataFrame({"monitoring_location_number": ["1"]}), None
+
+        monkeypatch.setattr(waterdata, "get_combined_metadata", fake_get_combined_metadata)
+
+        reader._fetch_site_catalog(["00060", "00095"], "ST", state="CA")
+
+        assert seen["state"] == "CA"
+        assert seen["parameter_code"] == ["00060", "00095"]
+        assert seen["site_type_code"] == "ST"
+        assert set(seen["data_type"]) == {"Continuous values", "Daily values"}
+        assert seen["skip_geometry"] is False
+
+    def test_state_and_bbox_arguments_from_read_sites_catalog(self, reader, monkeypatch):
+        seen = []
+
+        def fake_fetch(self, param_cds, site_types, **major_filter):
+            seen.append(major_filter)
+
+        monkeypatch.setattr(usgs.Reader, "_fetch_site_catalog", fake_fetch)
+
+        reader.read_sites_catalog(state_cds="ca")
+        reader.read_sites_catalog(bbox="-122,37,-120,39")
+
+        # lowercase state codes are normalized; bbox is passed as a float list
+        assert seen == [{"state": "CA"}, {"bbox": [-122.0, 37.0, -120.0, 39.0]}]
+
+
+class TestNormalizeCatalog:
+    """Mapping of Water Data API combined-metadata rows to the catalog."""
+
+    def test_series_selection(self, reader, fake_raw_catalog):
+        catalog = reader._normalize_catalog(fake_raw_catalog, ["00060", "00065"])
+        keys = set(zip(catalog["site_no"], catalog["param_cd"], catalog["duration_code"]))
+        # 00065 daily max (stat 00001) is excluded; only mean daily + instantaneous remain
+        assert keys == {
+            ("11447650", "00060", "E"),
+            ("11447650", "00060", "D"),
+            ("11303500", "00065", "E"),
+        }
+        row = catalog[(catalog["site_no"] == "11447650") & (catalog["duration_code"] == "D")].iloc[0]
+        assert row["stat_cd"] == "00003"
+        assert row["data_type_cd"] == "dv"
+        assert row["station_nm"] == "SACRAMENTO R A FREEPORT CA"
+        assert row["site_tp_cd"] == "ST"
+        assert row["unit"] == "cfs"
+        assert row["dec_long_va"] == pytest.approx(-121.5008)
+        assert row["begin_date"] == pd.Timestamp("1948-09-30 17:00")  # tz-naive Pacific (PDT)
+
+    def test_param_filter_and_non_usgs_agencies_dropped(self, reader, fake_raw_catalog):
+        raw = fake_raw_catalog
+        raw.loc[2, "agency_code"] = "CA574"
+        catalog = reader._normalize_catalog(raw, ["00060"])
+        assert set(catalog["param_cd"]) == {"00060"}
+        assert set(catalog["site_no"]) == {"11447650"}
+
+    def test_sublocations_collapse_to_one_series(self, reader, fake_raw_catalog):
+        raw = fake_raw_catalog.iloc[[0]].copy()
+        sub = raw.copy()
+        sub["sublocation_identifier"] = "West Fender"
+        sub["begin"] = pd.to_datetime(["2001-01-01"], utc=True)
+        sub["end"] = pd.to_datetime(["2030-01-01"], utc=True)
+        combined = pd.concat([sub, raw], ignore_index=True)
+
+        catalog = reader._normalize_catalog(combined, ["00060"])
+
+        assert len(catalog) == 1
+        # union of the two periods of record
+        assert catalog["begin_date"].iloc[0] < pd.Timestamp("2002-01-01")
+        assert catalog["end_date"].iloc[0] >= pd.Timestamp("2029-12-31")
+
+    def test_missing_columns_gives_empty_catalog(self, reader):
+        assert len(reader._normalize_catalog(pd.DataFrame({"x": [1]}), ["00060"])) == 0
+
 
 
 def test_bbox_filter():

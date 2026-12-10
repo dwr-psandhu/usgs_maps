@@ -32,7 +32,7 @@ from usgs_maps import usgs_cache_build
 @click.option("--state", "states", multiple=True, help="2-letter state code (repeatable).")
 @click.option("--bbox", default=None, help='Lat/lon box "west,south,east,north".')
 @click.option("--param", "params", multiple=True, help="USGS parameter code (repeatable).")
-@click.option("--site-type", "site_types", multiple=True, help="NWIS siteType (repeatable).")
+@click.option("--site-type", "site_types", multiple=True, help="Site type code (repeatable).")
 @click.option("--start", default=None, help="Series download start (YYYY-MM-DD).")
 @click.option("--end", default=None, help="Series download end (YYYY-MM-DD).")
 @click.option("--download/--no-download", default=True, help="Download series after catalog.")

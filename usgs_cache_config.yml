@@ -14,7 +14,7 @@ param_cds:                            # USGS parameter codes (omit for defaults)
   - "00010"   # Water temperature (deg C)
   - "00095"   # Specific conductance (uS/cm)
 
-# site_types: ST                      # optional NWIS siteType filter (e.g. ST = stream)
+# site_types: ST                      # optional site type code filter (e.g. ST = stream)
 
 start: "2022-01-01"                   # series-download window start (YYYY-MM-DD)
 end: "2024-12-31"                     # series-download window end

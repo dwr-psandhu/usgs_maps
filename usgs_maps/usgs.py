@@ -1,14 +1,20 @@
-"""USGS NWIS data-access layer for usgs_maps.
+"""USGS Water Data API access layer for usgs_maps.
 
 This module wraps the official `dataretrieval <https://github.com/DOI-USGS/dataretrieval-python>`_
-library to:
+library's ``waterdata`` module (the USGS Water Data APIs,
+https://api.waterdata.usgs.gov/, which replace the retired legacy NWIS
+``waterservices`` endpoints) to:
 
-* build a **station/series catalog** from the NWIS Site Service
-  (:func:`dataretrieval.nwis.get_info` with ``seriesCatalogOutput=True``),
-  optionally filtered by one or more state codes and/or a lat/lon bounding box;
-* retrieve **Instantaneous Values** (IV, ~15-min) and **Daily Values** (DV)
-  time series for a single site/parameter, with a local Parquet cache and
-  gap-fill-on-read (mirroring the ``cdec_maps`` design).
+* build a **station/series catalog** from the ``combined-metadata`` collection
+  (:func:`dataretrieval.waterdata.get_combined_metadata`), optionally filtered
+  by one or more state codes and/or a lat/lon bounding box;
+* retrieve **Instantaneous Values** (IV, ~15-min, ``get_continuous``) and
+  **Daily Values** (DV, ``get_daily``) time series for a single
+  site/parameter, with a local Parquet cache and gap-fill-on-read (mirroring
+  the ``cdec_maps`` design).
+
+Set the ``API_USGS_PAT`` environment variable to a Water Data API key
+(https://api.waterdata.usgs.gov/signup/) to raise the request rate limit.
 
 Conventions
 -----------
@@ -58,14 +64,23 @@ PARAM_INFO = {
 #: Default parameter codes displayed by the dashboard / built into the cache.
 DEFAULT_PARAM_CDS = ["00060", "00065", "00010", "00095", "00400", "63680"]
 
-#: The statewide site-service query is large and NWIS sometimes drops the
+#: The statewide catalog query is large and the service sometimes drops the
 #: response; retry before giving up (delay grows by this many seconds per attempt).
 CATALOG_QUERY_ATTEMPTS = 3
 CATALOG_QUERY_RETRY_DELAY = 30
 
-#: NWIS ``data_type_cd`` (from ``seriesCatalogOutput``) -> internal duration code.
+#: Legacy NWIS ``data_type_cd`` -> internal duration code.
 #: ``uv`` = unit (instantaneous) values; ``dv`` = daily values.
 _DATA_TYPE_TO_DURATION = {"uv": "E", "iv": "E", "dv": "D"}
+
+#: Water Data API ``data_type`` (combined-metadata) -> legacy ``data_type_cd``.
+_WATERDATA_DATA_TYPES = {"Continuous values": "uv", "Daily values": "dv"}
+
+#: Statistic id of continuous (instantaneous) series in the Water Data API.
+CONTINUOUS_STAT_CD = "00011"
+
+#: Prefix of USGS ids in the Water Data API (``USGS-<site_no>``).
+_AGENCY_PREFIX = "USGS"
 
 #: Internal duration code -> human-readable label.
 DURATION_LABEL = {"E": "instantaneous", "D": "daily"}
@@ -120,7 +135,7 @@ def duration_from_data_type(data_type_cd: str) -> str:
 
 @contextmanager
 def _ignore_dataretrieval_warnings():
-    """Context manager that silences dataretrieval's deprecation/qw warnings."""
+    """Context manager that silences dataretrieval's deprecation/parse warnings."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         warnings.simplefilter("ignore", UserWarning)
@@ -128,7 +143,7 @@ def _ignore_dataretrieval_warnings():
 
 
 class Reader(param.Parameterized):
-    """Reads the USGS NWIS site catalog and time series via ``dataretrieval``.
+    """Reads the USGS site catalog and time series via the Water Data API.
 
     Parameters
     ----------
@@ -160,7 +175,7 @@ class Reader(param.Parameterized):
         param_cds=None,
         site_types=None,
     ):
-        """Build a station/series catalog from the NWIS Site Service.
+        """Build a station/series catalog from the Water Data API.
 
         At least one of ``state_cds`` or ``bbox`` must be supplied.
 
@@ -168,8 +183,8 @@ class Reader(param.Parameterized):
         ----------
         state_cds : str or list of str, optional
             One or more 2-letter US state codes (e.g. ``"ca"`` or
-            ``["ca", "nv"]``).  NWIS allows only one state per request, so
-            each is queried separately and the results concatenated.
+            ``["ca", "nv"]``).  Each state is queried separately and the
+            results concatenated.
         bbox : str or sequence of float, optional
             Lat/lon bounding box ``"west,south,east,north"`` (decimal
             degrees).  When both ``state_cds`` and ``bbox`` are given, the
@@ -177,7 +192,7 @@ class Reader(param.Parameterized):
         param_cds : list of str, optional
             Parameter codes to keep (default :data:`DEFAULT_PARAM_CDS`).
         site_types : str or list of str, optional
-            NWIS ``siteType`` filter (e.g. ``"ST"`` for streams).  Defaults
+            Site type code filter (e.g. ``"ST"`` for streams).  Defaults
             to no site-type restriction.
 
         Returns
@@ -186,8 +201,6 @@ class Reader(param.Parameterized):
             One row per (site, parameter, duration) series, with the columns
             in :data:`CATALOG_COLUMNS` plus a WGS84 ``geometry`` column.
         """
-        from dataretrieval import nwis
-
         if not state_cds and not bbox:
             raise ValueError(
                 "read_sites_catalog requires at least one of state_cds or bbox"
@@ -204,13 +217,13 @@ class Reader(param.Parameterized):
             for state in state_cds:
                 frames.append(
                     self._fetch_site_catalog(
-                        nwis, param_cds, site_types, stateCd=state
+                        param_cds, site_types, state=str(state).upper()
                     )
                 )
         elif bbox_str is not None:
             frames.append(
                 self._fetch_site_catalog(
-                    nwis, param_cds, site_types, bBox=bbox_str
+                    param_cds, site_types, bbox=list(_bbox_bounds(bbox_str))
                 )
             )
 
@@ -233,25 +246,33 @@ class Reader(param.Parameterized):
                     len(catalog), catalog["site_no"].nunique())
         return catalog
 
-    def _fetch_site_catalog(self, nwis, param_cds, site_types, **major_filter):
-        """Single NWIS site-service query with ``seriesCatalogOutput=True``.
+    def _fetch_site_catalog(self, param_cds, site_types, **major_filter):
+        """Single ``combined-metadata`` query for the series inventory.
 
-        The statewide query is large and NWIS sometimes drops the response, so a
-        failed query is retried with a growing delay before giving up (``None``).
+        ``major_filter`` is either ``state=<code>`` or ``bbox=[w, s, e, n]``.
+        The statewide query is large and the service sometimes drops the
+        response, so a failed query is retried with a growing delay before
+        giving up (``None``).
         """
+        from dataretrieval import waterdata
+
         kwargs = dict(major_filter)
-        kwargs["parameterCd"] = param_cds
-        kwargs["seriesCatalogOutput"] = True
+        kwargs.update(
+            parameter_code=param_cds,
+            data_type=list(_WATERDATA_DATA_TYPES),
+            skip_geometry=False,
+            limit=50000,
+        )
         if site_types:
-            kwargs["siteType"] = site_types
+            kwargs["site_type_code"] = site_types
         for attempt in range(1, CATALOG_QUERY_ATTEMPTS + 1):
             try:
                 with _ignore_dataretrieval_warnings():
-                    df, _ = nwis.get_info(**kwargs)
+                    df, _ = waterdata.get_combined_metadata(**kwargs)
                 break
             except Exception as exc:
                 logger.warning(
-                    "site-service query failed for %s (attempt %d/%d): %s",
+                    "catalog query failed for %s (attempt %d/%d): %s",
                     major_filter, attempt, CATALOG_QUERY_ATTEMPTS, exc,
                 )
                 if attempt == CATALOG_QUERY_ATTEMPTS:
@@ -259,54 +280,75 @@ class Reader(param.Parameterized):
                 time.sleep(CATALOG_QUERY_RETRY_DELAY * attempt)
         if df is None or len(df) == 0:
             return None
-        return pd.DataFrame(df)
+        return df
 
     def _normalize_catalog(self, raw: pd.DataFrame, param_cds):
-        """Normalize a raw NWIS series-catalog frame to :data:`CATALOG_COLUMNS`."""
+        """Normalize a raw ``combined-metadata`` frame to :data:`CATALOG_COLUMNS`."""
         import geopandas as gpd
 
-        df = raw.copy()
-
-        # parm_cd / data_type_cd may vary in casing/name across responses
-        parm_col = _first_present(df, ["parm_cd", "parameter_cd", "param_cd"])
-        dtype_col = _first_present(df, ["data_type_cd"])
-        if parm_col is None or dtype_col is None:
-            logger.warning("_normalize_catalog: missing parm_cd/data_type_cd columns")
+        required = {"monitoring_location_number", "parameter_code", "data_type", "geometry"}
+        if not required.issubset(raw.columns):
+            logger.warning(
+                "_normalize_catalog: missing columns %s", sorted(required - set(raw.columns))
+            )
             return self._empty_catalog()
 
-        df["param_cd"] = df[parm_col].astype(str).str.zfill(5)
-        df["data_type_cd"] = df[dtype_col].astype(str).str.lower()
-        df["duration_code"] = df["data_type_cd"].map(_DATA_TYPE_TO_DURATION)
+        df = pd.DataFrame(raw).copy()
+        if "agency_code" in df.columns:
+            df = df[df["agency_code"] == _AGENCY_PREFIX]
 
-        # Keep only instantaneous / daily series for the requested parameters
-        df = df[df["duration_code"].isin(["E", "D"])]
+        df["data_type_cd"] = df["data_type"].map(_WATERDATA_DATA_TYPES)
+        df["duration_code"] = df["data_type_cd"].map(_DATA_TYPE_TO_DURATION)
+        df["param_cd"] = df["parameter_code"].astype(str).str.zfill(5)
+        stat = df.get("statistic_id", pd.Series("", index=df.index)).fillna("").astype(str)
+        df["stat_cd"] = stat
+
+        # Instantaneous series carry the continuous statistic; daily series are
+        # limited to the configured statistic (mean by default).
+        keep_stat = ((df["duration_code"] == "E") & (stat == CONTINUOUS_STAT_CD)) | (
+            (df["duration_code"] == "D") & (stat == self.stat_cd)
+        )
+        df = df[keep_stat]
         df = df[df["param_cd"].isin([str(p).zfill(5) for p in param_cds])]
         if len(df) == 0:
             return self._empty_catalog()
 
-        df["site_no"] = df["site_no"].astype(str)
-        df["station_nm"] = df.get("station_nm", "").astype(str)
+        geom = gpd.GeoSeries(df["geometry"], crs="EPSG:4326")
+        df["dec_long_va"] = geom.x
+        df["dec_lat_va"] = geom.y
+        df = df.dropna(subset=["dec_lat_va", "dec_long_va"])
+
+        df["site_no"] = df["monitoring_location_number"].astype(str)
+        df["station_nm"] = df.get("monitoring_location_name", "").astype(str)
         df["param_name"] = df["param_cd"].map(param_name)
         df["unit"] = df["param_cd"].map(param_unit)
         df["duration"] = df["duration_code"].map(DURATION_LABEL)
-        df["stat_cd"] = df.get("stat_cd", "").astype(str)
-        df["begin_date"] = pd.to_datetime(df.get("begin_date"), errors="coerce")
-        df["end_date"] = pd.to_datetime(df.get("end_date"), errors="coerce")
-        df["dec_lat_va"] = pd.to_numeric(df.get("dec_lat_va"), errors="coerce")
-        df["dec_long_va"] = pd.to_numeric(df.get("dec_long_va"), errors="coerce")
-        df["site_tp_cd"] = df.get("site_tp_cd", "").astype(str)
-        df["huc_cd"] = df.get("huc_cd", "").astype(str)
-        df["agency_cd"] = df.get("agency_cd", "USGS").astype(str)
-        df["source"] = "USGS NWIS"
+        df["site_tp_cd"] = df.get("site_type_code", "").astype(str)
+        df["huc_cd"] = df.get("hydrologic_unit_code", "").astype(str)
+        df["agency_cd"] = df.get("agency_code", _AGENCY_PREFIX).astype(str)
+        df["source"] = "USGS Water Data API"
+        for src, dst in (("begin", "begin_date"), ("end", "end_date")):
+            ts = pd.to_datetime(df.get(src), utc=True, errors="coerce")
+            df[dst] = ts.dt.tz_convert(self.output_tz).dt.tz_localize(None)
 
-        df = df.dropna(subset=["dec_lat_va", "dec_long_va"])
-        gdf = gpd.GeoDataFrame(
+        # Several series (e.g. sublocations) can exist per site/param/duration;
+        # they are retrieved together, so report the union of their periods and
+        # prefer the row without a sublocation for the remaining attributes.
+        key = ["site_no", "param_cd", "duration_code"]
+        df["begin_date"] = df.groupby(key)["begin_date"].transform("min")
+        df["end_date"] = df.groupby(key)["end_date"].transform("max")
+        if "sublocation_identifier" in df.columns:
+            df = df.sort_values(
+                "sublocation_identifier", na_position="first", kind="stable"
+            )
+        df = df.drop_duplicates(subset=key)
+
+        return gpd.GeoDataFrame(
             df[CATALOG_COLUMNS].copy(),
             geometry=gpd.points_from_xy(
                 df["dec_long_va"], df["dec_lat_va"], crs="EPSG:4326"
             ),
         )
-        return gdf
 
     @staticmethod
     def _empty_catalog():
@@ -330,7 +372,7 @@ class Reader(param.Parameterized):
     ):
         """Build the catalog and persist it to ``usgs_sites_catalog.csv``.
 
-        An empty result means the NWIS query failed or matched nothing; it is
+        An empty result means the catalog query failed or matched nothing; it is
         never written, so the last good catalog (which the web app reads) survives.
         """
         catalog = self.read_sites_catalog(
@@ -338,7 +380,7 @@ class Reader(param.Parameterized):
         )
         if len(catalog) == 0:
             raise RuntimeError(
-                "NWIS returned no catalog rows; keeping the existing "
+                "Water Data API returned no catalog rows; keeping the existing "
                 f"{self.catalog_csv_path()} unchanged"
             )
         out = pd.DataFrame(catalog.drop(columns="geometry"))
@@ -398,89 +440,69 @@ class Reader(param.Parameterized):
     def _fetch_raw(self, site_no, param_cd, duration_code, start, end) -> pd.DataFrame:
         """Fetch a single IV/DV window and return a tz-naive ``VALUE`` frame.
 
-        For daily values (``duration_code == "D"``), ``nwis.get_dv`` is tried
-        first.  If it returns empty (the DV NWIS REST endpoint has been
-        decommissioned in newer versions of *dataretrieval*), we fall back to
-        fetching IV data via ``nwis.get_iv`` and resampling to a daily mean —
-        which is equivalent to ``statCd="00003"`` and will work as long as the
-        instantaneous-value endpoint is alive.
+        Daily values (``duration_code == "D"``) come from
+        :func:`dataretrieval.waterdata.get_daily` (statistic :attr:`stat_cd`).
+        Many sites (e.g. tidal ones) stopped publishing computed daily values
+        but still have instantaneous data, so an empty daily response falls back
+        to the daily mean of the instantaneous values
+        (:func:`dataretrieval.waterdata.get_continuous`).
+        ``start``/``end`` are tz-naive Pacific times (or dates).
         """
-        from dataretrieval import nwis
-
-        start_s = pd.to_datetime(start).strftime("%Y-%m-%d")
-        end_s = pd.to_datetime(end).strftime("%Y-%m-%d")
-
-        def _get_iv():
-            with _ignore_dataretrieval_warnings():
-                return nwis.get_iv(
-                    sites=site_no, start=start_s, end=end_s,
-                    parameterCd=param_cd, multi_index=False,
-                )
-
-        df = None
         if duration_code == "D":
-            try:
-                with _ignore_dataretrieval_warnings():
-                    df_dv, _ = nwis.get_dv(
-                        sites=site_no, start=start_s, end=end_s,
-                        parameterCd=param_cd, statCd=self.stat_cd, multi_index=False,
-                    )
-                if df_dv is not None and len(df_dv) > 0:
-                    value_col = _find_value_column(df_dv, param_cd)
-                    if value_col is not None:
-                        df = df_dv
-            except Exception as exc:
-                logger.debug("get_dv failed for %s/%s, will fallback to IV resample: %s",
-                             site_no, param_cd, exc)
+            out = self._fetch_window(
+                site_no, param_cd, duration_code, start, end
+            )
+            if len(out):
+                return out
+            logger.debug("_fetch_raw %s/%s/D: get_daily empty, falling back to "
+                         "instantaneous values resampled to daily mean", site_no, param_cd)
+            inst = self._fetch_window(site_no, param_cd, "E", start, end)
+            if not len(inst):
+                return inst
+            daily = inst.resample("D").mean()
+            daily.index.name = "datetime"
+            return daily.dropna()
+        return self._fetch_window(site_no, param_cd, duration_code, start, end)
 
-            if df is None:
-                # DV endpoint returned no data (decommissioned) — compute daily
-                # mean from IV data and resample.  This is equivalent to
-                # statCd="00003" (mean daily value).
-                logger.debug(
-                    "_fetch_raw %s/%s/D: get_dv empty, falling back to IV+daily-resample",
-                    site_no, param_cd,
-                )
-                try:
-                    df_iv, _ = _get_iv()
-                    if df_iv is not None and len(df_iv) > 0:
-                        value_col = _find_value_column(df_iv, param_cd)
-                        if value_col is not None:
-                            df_iv = df_iv[[value_col]].copy()
-                            df_iv.columns = ["VALUE"]
-                            df_iv["VALUE"] = pd.to_numeric(df_iv["VALUE"], errors="coerce")
-                            df_iv.index = _to_pacific_naive(df_iv.index, self.output_tz)
-                            df_iv.index.name = "datetime"
-                            df_iv = df_iv[~df_iv.index.duplicated(keep="last")].sort_index()
-                            # Resample to daily mean — midnight of each calendar day.
-                            daily = df_iv.resample("D").mean()
-                            return daily[~daily.index.duplicated(keep="last")].sort_index()
-                except Exception as exc:
-                    logger.debug("IV fallback fetch failed for %s/%s: %s",
-                                 site_no, param_cd, exc)
-                return pd.DataFrame(columns=["VALUE"])
-        else:
-            try:
-                df, _ = _get_iv()
-            except Exception as exc:
-                logger.debug("fetch %s/%s/%s %s-%s failed: %s",
-                             site_no, param_cd, duration_code, start_s, end_s, exc)
-                return pd.DataFrame(columns=["VALUE"])
+    def _fetch_window(self, site_no, param_cd, duration_code, start, end) -> pd.DataFrame:
+        """One Water Data API request (daily or continuous) as a ``VALUE`` frame."""
+        from dataretrieval import waterdata
+
+        location_id = f"{_AGENCY_PREFIX}-{site_no}"
+        try:
+            with _ignore_dataretrieval_warnings():
+                if duration_code == "D":
+                    df, _ = waterdata.get_daily(
+                        monitoring_location_id=location_id,
+                        parameter_code=param_cd,
+                        statistic_id=self.stat_cd,
+                        time=_daily_time_window(start, end),
+                        skip_geometry=True,
+                    )
+                else:
+                    df, _ = waterdata.get_continuous(
+                        monitoring_location_id=location_id,
+                        parameter_code=param_cd,
+                        time=_continuous_time_window(start, end, self.output_tz),
+                    )
+        except Exception as exc:
+            logger.warning("fetch %s/%s/%s %s - %s failed: %s",
+                           site_no, param_cd, duration_code, start, end, exc)
+            return pd.DataFrame(columns=["VALUE"])
 
         if df is None or len(df) == 0:
             return pd.DataFrame(columns=["VALUE"])
-
-        value_col = _find_value_column(df, param_cd)
-        if value_col is None:
+        if "time" not in df.columns or "value" not in df.columns:
             logger.warning(
-                "_fetch_raw %s/%s/%s: no value column found in %s",
+                "_fetch_window %s/%s/%s: no time/value columns found in %s",
                 site_no, param_cd, duration_code, list(df.columns),
             )
             return pd.DataFrame(columns=["VALUE"])
 
-        out = df[[value_col]].copy()
-        out.columns = ["VALUE"]
-        out["VALUE"] = pd.to_numeric(out["VALUE"], errors="coerce")
+        out = pd.DataFrame(
+            {"VALUE": pd.to_numeric(df["value"], errors="coerce").to_numpy()},
+            index=pd.DatetimeIndex(pd.to_datetime(df["time"])),
+        )
         out.index = _to_pacific_naive(out.index, self.output_tz)
         out.index.name = "datetime"
         out = out[~out.index.duplicated(keep="last")].sort_index()
@@ -493,10 +515,9 @@ class Reader(param.Parameterized):
         --------
         * **Daily (D)**: one single ``_fetch_raw`` call for the whole range —
           daily data is tiny (~365 rows/year) so there is no reason to chunk
-          it.  This also ensures the ``get_dv``-empty fallback log fires at
-          most *once* per station rather than once per year.
+          it.
         * **Instantaneous (E)**: yearly-chunked via ``dask.delayed`` (parallel)
-          to avoid NWIS timeouts on large IV windows.
+          to keep each request manageable.
         """
         import dask
 
@@ -537,7 +558,7 @@ class Reader(param.Parameterized):
         return df
 
     def read_station_data(self, site_no, param_cd, duration_code, start, end) -> pd.DataFrame:
-        """Return cached series for a site/param/duration, gap-filling from NWIS.
+        """Return cached series for a site/param/duration, gap-filling from the API.
 
         Mirrors the ``cdec_maps`` caching strategy: load whatever is cached,
         fetch only the missing head/tail windows, persist, and return the
@@ -583,33 +604,36 @@ class Reader(param.Parameterized):
 # ---------------------------------------------------------------------------
 
 
-def _first_present(df: pd.DataFrame, candidates):
-    for c in candidates:
-        if c in df.columns:
-            return c
-    return None
+def _daily_time_window(start, end) -> str:
+    """``"YYYY-MM-DD/YYYY-MM-DD"`` interval (inclusive) for ``get_daily``."""
+    return (
+        f"{pd.Timestamp(start).strftime('%Y-%m-%d')}/"
+        f"{pd.Timestamp(end).strftime('%Y-%m-%d')}"
+    )
 
 
-def _find_value_column(df: pd.DataFrame, param_cd: str):
-    """Return the value column for ``param_cd`` (ignoring qualifier ``*_cd`` cols)."""
-    param_cd = str(param_cd)
-    # Exact match first
-    for c in df.columns:
-        if c == param_cd:
-            return c
-    # Prefixed (e.g. '00060_Mean') but not a qualifier column
-    for c in df.columns:
-        if c.endswith("_cd"):
-            continue
-        if c.startswith(param_cd + "_"):
-            return c
-    return None
+def _continuous_time_window(start, end, output_tz=OUTPUT_TZ) -> str:
+    """UTC ISO-8601 interval for ``get_continuous`` from tz-naive Pacific times.
+
+    A date-only ``end`` (midnight) is extended to cover that whole day.
+    """
+    def _to_utc(ts):
+        ts = pd.Timestamp(ts)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(output_tz, ambiguous=True, nonexistent="shift_forward")
+        return ts.tz_convert("UTC")
+
+    end = pd.Timestamp(end)
+    if end == end.normalize():
+        end = end + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    return f"{_to_utc(start).strftime(fmt)}/{_to_utc(end).strftime(fmt)}"
 
 
 def _to_pacific_naive(index, output_tz=OUTPUT_TZ):
     """Convert a (possibly tz-aware or Period) index to tz-naive Pacific time.
 
-    ``nwis.get_dv`` can return a ``PeriodIndex`` for daily data.  Convert it
+    Daily data can come back as a ``PeriodIndex``.  Convert it
     to a ``DatetimeIndex`` via ``to_timestamp()`` before the timezone dance,
     matching the pattern documented in the pydsm conventions.
     """

@@ -41,7 +41,7 @@ dependencies = [
     "panel",
     "panel-material-ui",
     "tqdm",
-    "dataretrieval",
+    "dataretrieval>=1.2",
     "vtools @ git+https://github.com/CADWRDeltaModeling/vtools3",
     "dvue @ git+https://github.com/CADWRDeltaModeling/dvue"
 ]

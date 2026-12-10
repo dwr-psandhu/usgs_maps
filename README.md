@@ -1,14 +1,21 @@
 # usgs_maps
 
-Interactive maps and dashboards for **USGS National Water Information System
-(NWIS)** data, built on the reusable [`dvue`](https://github.com/CADWRDeltaModeling/dvue)
-Panel + HoloViews + GeoViews framework.
+Interactive maps and dashboards for **USGS water data**, built on the reusable
+[`dvue`](https://github.com/CADWRDeltaModeling/dvue) Panel + HoloViews + GeoViews
+framework.
 
 `usgs_maps` is a sibling of
 [`cdec_maps`](https://github.com/dwr-psandhu/cdec-maps): it caches a station
-catalog derived from the NWIS **Site Service** and serves time series from the
-NWIS **Instantaneous Values (IV)** and **Daily Values (DV)** services, with a
-local Parquet cache and gap-fill-on-read.
+catalog derived from the USGS **Water Data API**
+([api.waterdata.usgs.gov](https://api.waterdata.usgs.gov/), `combined-metadata`
+collection) and serves time series from its **continuous** (instantaneous, IV)
+and **daily** (DV) collections, with a local Parquet cache and gap-fill-on-read.
+It uses the `dataretrieval.waterdata` module; the legacy NWIS `waterservices`
+endpoints (`dataretrieval.nwis`) are retired and no longer used.
+
+Set the `API_USGS_PAT` environment variable to a
+[Water Data API key](https://api.waterdata.usgs.gov/signup/) to raise the
+request rate limit (optional).
 
 ## Features
 
@@ -62,7 +69,7 @@ Example `usgs_cache_config.yml`:
 states: [ca, nv]
 bbox: "-122.5,37.5,-121.0,38.5"   # optional; post-filters when states set
 param_cds: ["00060", "00065"]
-site_types: ST                     # optional NWIS siteType filter
+site_types: ST                     # optional site type code filter
 start: "2020-01-01"
 end: "2024-12-31"
 download: true
@@ -119,15 +126,17 @@ dvue ui usgs:bbox=-122.5,37.5,-121,38.5
 
 ```bash
 pytest -m "not live"   # offline suite (default)
-pytest -m live         # network tests against live NWIS
+pytest -m live         # network tests against the live Water Data API
 ```
 
 ## Conventions
 
 - `site_no` is always a **string** (preserves leading zeros).
-- IV timestamps are tz-aware UTC from NWIS; they are converted to
+- Continuous (IV) timestamps are tz-aware UTC from the API; they are converted to
   `America/Los_Angeles` and the tz is **dropped** (tz-naive Pacific) to match
   the vtools tidal-filter expectations.
+- Where a site has no computed daily values (e.g. tidal sites), the daily series
+  is the daily mean of the instantaneous values.
 - Catalog geometry is WGS84 (`EPSG:4326`).
 - Catalog primary key: `["site_no", "param_cd", "duration_code"]`.
 - Reference name format: `f"{site_no}/{param_cd}/{duration_code}"`.

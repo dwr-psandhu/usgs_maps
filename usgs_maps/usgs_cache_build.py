@@ -10,7 +10,7 @@ config file (see :func:`load_build_config`).  Example YAML::
     states: [ca, nv]
     bbox: "-122.5,37.5,-121.0,38.5"   # optional; post-filters when states set
     param_cds: ["00060", "00065"]
-    site_types: ST                     # optional NWIS siteType filter
+    site_types: ST                     # optional site type code filter
     start: "2020-01-01"                # optional; for series pre-download
     end: "2024-12-31"
     download: true                     # download series, not just the catalog

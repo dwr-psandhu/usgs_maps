@@ -1,12 +1,12 @@
 """Tests for station 11447650 (Sacramento R. at Freeport) — offline and live.
 
-The live tests require ``--run-live`` and a working NWIS connection::
+The live tests require ``--run-live`` and a working Water Data API connection::
 
     pytest tests/test_live_station.py --run-live -v
 
 They are designed to catch regressions in:
-- ``_to_pacific_naive`` handling of PeriodIndex (DV daily data)
-- ``_find_value_column`` detecting ``"00060_Mean"`` vs ``"00060_Mean_cd"``
+- ``_to_pacific_naive`` handling of PeriodIndex (daily data)
+- The ``get_daily`` / ``get_continuous`` column contract (``time``/``value``)
 - The Parquet cache round-trip for daily and instantaneous series
 - ``read_station_data`` returning non-empty data in a recent window
 """
@@ -35,39 +35,6 @@ LIVE_END = "2024-12-31"
 # Offline tests — no network access required
 # ===========================================================================
 
-class TestFindValueColumn:
-    """_find_value_column covers both NWIS DV and IV column-naming conventions."""
-
-    def test_exact_match(self):
-        # IV response: column is exactly the param code
-        df = pd.DataFrame(columns=["00060", "00060_cd"])
-        assert usgs._find_value_column(df, "00060") == "00060"
-
-    def test_dv_mean_suffix(self):
-        # DV response: column is "00060_Mean" (stat 00003 = mean)
-        df = pd.DataFrame(columns=["00060_Mean", "00060_Mean_cd"])
-        assert usgs._find_value_column(df, "00060") == "00060_Mean"
-
-    def test_exact_beats_prefixed(self):
-        # When both exist, exact match wins
-        df = pd.DataFrame(columns=["00060", "00060_Mean", "00060_Mean_cd"])
-        assert usgs._find_value_column(df, "00060") == "00060"
-
-    def test_qualifier_not_returned(self):
-        # Qualifier columns (ending in _cd) must never be returned
-        df = pd.DataFrame(columns=["00060_cd"])
-        assert usgs._find_value_column(df, "00060") is None
-
-    def test_wrong_param_not_returned(self):
-        df = pd.DataFrame(columns=["00065", "00065_cd"])
-        assert usgs._find_value_column(df, "00060") is None
-
-    def test_dv_other_stat_suffix(self):
-        # Some NWIS DV responses use "Maximum" / "Minimum"
-        df = pd.DataFrame(columns=["00060_Maximum", "00060_Maximum_cd"])
-        assert usgs._find_value_column(df, "00060") == "00060_Maximum"
-
-
 class TestToPacificNaive:
     """_to_pacific_naive handles UTC DatetimeIndex, tz-naive index, and PeriodIndex."""
 
@@ -85,7 +52,7 @@ class TestToPacificNaive:
         assert list(out) == list(idx)
 
     def test_period_index_daily(self):
-        """DV data from nwis.get_dv may return a PeriodIndex ('D' frequency).
+        """DV data from get_daily may carry a PeriodIndex ('D' frequency).
 
         The old implementation did ``pd.DatetimeIndex(period_index)`` which
         in pandas ≥ 2.0 raises TypeError.  The fix calls ``.to_timestamp()``
@@ -107,99 +74,160 @@ class TestToPacificNaive:
 
 
 class TestFetchRawOffline:
-    """_fetch_raw offline — monkeypatched nwis returns synthetic DV frames."""
+    """_fetch_raw offline — monkeypatched waterdata returns synthetic frames."""
 
-    def _make_dv_frame(self, site_no, param_cd, start, end, use_period_index=False):
-        """Return a frame shaped like ``nwis.get_dv`` with ``multi_index=False``."""
-        if use_period_index:
-            idx = pd.period_range(start, end, freq="D")
-        else:
-            idx = pd.date_range(start, end, freq="D", tz="UTC")
-        vals = np.random.uniform(1000, 5000, size=len(idx))
+    @staticmethod
+    def _daily_frame(start, end):
+        idx = pd.date_range(start, end, freq="D")  # tz-naive dates, as get_daily returns
         return pd.DataFrame(
-            {f"{param_cd}_Mean": vals, f"{param_cd}_Mean_cd": ["A"] * len(idx)},
-            index=idx,
+            {"time": idx, "value": np.random.uniform(1000, 5000, len(idx))}
         )
 
-    def test_dv_utc_datetimeindex(self, reader, monkeypatch):
-        """DV data with a UTC DatetimeIndex is correctly converted."""
-        frame = self._make_dv_frame(SITE, PARAM_CD, "2024-01-01", "2024-01-10")
+    @staticmethod
+    def _continuous_frame(start, end):
+        idx = pd.date_range(start, end, freq="15min", tz="UTC")
+        return pd.DataFrame(
+            {"time": idx, "value": np.random.uniform(1000, 5000, len(idx))}
+        )
 
-        def _fake_get_dv(**kw):
-            return frame, {}
+    def test_daily_uses_get_daily(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
 
-        import dataretrieval.nwis as nwis_mod
-        monkeypatch.setattr(nwis_mod, "get_dv", lambda **kw: _fake_get_dv(**kw))
+        frame = self._daily_frame("2024-01-01", "2024-01-10")
+        seen = {}
+
+        def fake_get_daily(**kw):
+            seen.update(kw)
+            return frame, None
+
+        monkeypatch.setattr(waterdata, "get_daily", fake_get_daily)
 
         out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2024-01-01", "2024-01-10")
+
+        assert seen["monitoring_location_id"] == f"USGS-{SITE}"
+        assert seen["parameter_code"] == PARAM_CD
+        assert seen["statistic_id"] == "00003"
+        assert seen["time"] == "2024-01-01/2024-01-10"
         assert isinstance(out.index, pd.DatetimeIndex)
         assert out.index.tz is None
+        assert out.index[0] == pd.Timestamp("2024-01-01")
+        assert list(out.columns) == ["VALUE"]
+        assert len(out) == len(frame)
+
+    def test_continuous_uses_get_continuous_and_converts_to_pacific(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
+
+        frame = self._continuous_frame("2024-01-01 08:00", "2024-01-01 09:00")
+        seen = {}
+
+        def fake_get_continuous(**kw):
+            seen.update(kw)
+            return frame, None
+
+        monkeypatch.setattr(waterdata, "get_continuous", fake_get_continuous)
+
+        out = reader._fetch_raw(SITE, PARAM_CD, IV_DURATION, "2024-01-01", "2024-01-01")
+
+        assert seen["monitoring_location_id"] == f"USGS-{SITE}"
+        assert seen["parameter_code"] == PARAM_CD
+        assert seen["time"] == "2024-01-01T08:00:00Z/2024-01-02T07:59:59Z"
+        assert out.index.tz is None
+        assert out.index[0] == pd.Timestamp("2024-01-01 00:00")  # 08:00Z = 00:00 PST
+        assert len(out) == len(frame)
+
+    def test_duplicate_timestamps_deduplicated(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
+
+        frame = self._continuous_frame("2024-01-01", "2024-01-01 01:00")
+        frame = pd.concat([frame, frame], ignore_index=True)
+        monkeypatch.setattr(waterdata, "get_continuous", lambda **kw: (frame, None))
+
+        out = reader._fetch_raw(SITE, PARAM_CD, IV_DURATION, "2024-01-01", "2024-01-01")
+
+        assert out.index.is_unique
+        assert out.index.is_monotonic_increasing
+
+    def test_missing_columns_returns_empty(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
+
+        frame = pd.DataFrame({"some_other_col": [1.0]})
+        monkeypatch.setattr(waterdata, "get_daily", lambda **kw: (frame, None))
+        monkeypatch.setattr(waterdata, "get_continuous", lambda **kw: (frame, None))
+
+        out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2024-01-01", "2024-01-02")
+        assert len(out) == 0
         assert "VALUE" in out.columns
-        assert len(out) == len(frame)
 
-    def test_dv_period_index(self, reader, monkeypatch):
-        """DV data with a PeriodIndex (some dataretrieval versions) is handled."""
-        frame = self._make_dv_frame(
-            SITE, PARAM_CD, "2024-01-01", "2024-01-10", use_period_index=True
-        )
+    def test_daily_falls_back_to_instantaneous_daily_mean(self, reader, monkeypatch):
+        """Sites without computed daily values get the daily mean of the IV data."""
+        import dataretrieval.waterdata as waterdata
 
-        import dataretrieval.nwis as nwis_mod
-        monkeypatch.setattr(nwis_mod, "get_dv", lambda **kw: (frame, {}))
+        # 3 full Pacific days of 15-min data (PST = UTC-8): constant value per day
+        idx = pd.date_range("2024-01-01 08:00", "2024-01-04 07:45", freq="15min", tz="UTC")
+        values = np.repeat([10.0, 20.0, 30.0], len(idx) // 3)
+        iv = pd.DataFrame({"time": idx, "value": values})
+        calls = {"daily": 0, "continuous": 0}
 
-        out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2024-01-01", "2024-01-10")
-        assert isinstance(out.index, pd.DatetimeIndex)
-        assert out.index.tz is None
-        assert len(out) == len(frame)
+        def fake_get_daily(**kw):
+            calls["daily"] += 1
+            return pd.DataFrame(), None
 
-    def test_dv_fallback_when_get_dv_empty(self, reader, monkeypatch):
-        """When nwis.get_dv returns empty, _fetch_raw falls back to IV+daily-resample."""
-        import dataretrieval.nwis as nwis_mod
+        def fake_get_continuous(**kw):
+            calls["continuous"] += 1
+            return iv, None
 
-        empty_dv = pd.DataFrame({"site_no": pd.Series(dtype=str)})
-        monkeypatch.setattr(nwis_mod, "get_dv", lambda **kw: (empty_dv, {}))
-
-        iv_idx = pd.date_range("2024-01-01", "2024-01-04", freq="15min", tz="UTC")
-        iv_vals = np.random.uniform(1000, 5000, len(iv_idx))
-        iv_frame = pd.DataFrame(
-            {PARAM_CD: iv_vals, f"{PARAM_CD}_cd": ["A"] * len(iv_idx)},
-            index=iv_idx,
-        )
-        monkeypatch.setattr(nwis_mod, "get_iv", lambda **kw: (iv_frame, {}))
+        monkeypatch.setattr(waterdata, "get_daily", fake_get_daily)
+        monkeypatch.setattr(waterdata, "get_continuous", fake_get_continuous)
 
         out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2024-01-01", "2024-01-03")
-        # UTC "2024-01-01 00:00" = PST "2023-12-31 16:00" so resample to "D"
-        # can produce an extra 2023-12-31 bucket; allow 3 or 4 rows.
-        assert len(out) >= 3, f"Expected ≥3 daily rows, got {len(out)}"
-        assert isinstance(out.index, pd.DatetimeIndex)
+
+        assert calls == {"daily": 1, "continuous": 1}
         assert out.index.tz is None
-        assert "VALUE" in out.columns
-        assert out["VALUE"].notna().all()
+        assert list(out.index) == list(pd.date_range("2024-01-01", periods=3))
+        assert list(out["VALUE"]) == [10.0, 20.0, 30.0]
 
-    def test_missing_column_returns_empty(self, reader, monkeypatch):
-        """If the response has no recognisable value column, return empty."""
-        import dataretrieval.nwis as nwis_mod
+    def test_daily_does_not_fall_back_when_daily_available(self, reader, monkeypatch):
+        import dataretrieval.waterdata as waterdata
 
-        frame = pd.DataFrame(
-            {"some_other_col": [1.0], "some_other_col_cd": ["A"]},
-            index=pd.date_range("2024-01-01", periods=1, tz="UTC"),
+        monkeypatch.setattr(
+            waterdata, "get_daily",
+            lambda **kw: (self._daily_frame("2014-01-01", "2014-01-05"), None),
         )
-        monkeypatch.setattr(nwis_mod, "get_dv", lambda **kw: (frame, {}))
-        # Also patch get_iv so the fallback doesn't hit live NWIS
-        monkeypatch.setattr(nwis_mod, "get_iv", lambda **kw: (pd.DataFrame(), {}))
 
-        out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2024-01-01", "2024-01-02")
+        def unexpected(**kw):
+            raise AssertionError("get_continuous must not be called")
+
+        monkeypatch.setattr(waterdata, "get_continuous", unexpected)
+
+        out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2014-01-01", "2014-01-05")
+        assert len(out) == 5
+
+    @pytest.mark.parametrize("duration", [DV_DURATION, IV_DURATION])
+    def test_empty_response(self, reader, monkeypatch, duration):
+        import dataretrieval.waterdata as waterdata
+
+        monkeypatch.setattr(waterdata, "get_daily", lambda **kw: (pd.DataFrame(), None))
+        monkeypatch.setattr(waterdata, "get_continuous", lambda **kw: (pd.DataFrame(), None))
+
+        out = reader._fetch_raw(SITE, PARAM_CD, duration, "2024-01-01", "2024-01-02")
         assert len(out) == 0
         assert "VALUE" in out.columns
 
-    def test_empty_nwis_response(self, reader, monkeypatch):
-        """When both get_dv AND get_iv return empty, _fetch_raw returns an empty frame."""
-        import dataretrieval.nwis as nwis_mod
-        monkeypatch.setattr(nwis_mod, "get_dv", lambda **kw: (pd.DataFrame(), {}))
-        monkeypatch.setattr(nwis_mod, "get_iv", lambda **kw: (pd.DataFrame(), {}))
+    @pytest.mark.parametrize("duration", [DV_DURATION, IV_DURATION])
+    def test_request_error_returns_empty_and_is_logged(self, reader, monkeypatch, caplog, duration):
+        import dataretrieval.waterdata as waterdata
 
-        out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2024-01-01", "2024-01-02")
+        def boom(**kw):
+            raise RuntimeError("service unavailable")
+
+        monkeypatch.setattr(waterdata, "get_daily", boom)
+        monkeypatch.setattr(waterdata, "get_continuous", boom)
+
+        with caplog.at_level("WARNING", logger=usgs.logger.name):
+            out = reader._fetch_raw(SITE, PARAM_CD, duration, "2024-01-01", "2024-01-02")
+
         assert len(out) == 0
-        assert "VALUE" in out.columns
+        assert "service unavailable" in caplog.text
 
 
 # ===========================================================================
@@ -207,33 +235,27 @@ class TestFetchRawOffline:
 # ===========================================================================
 
 @pytest.mark.live
-def test_live_get_dv_raw_columns(reader):
-    """Check exact column names returned by nwis.get_dv for 11447650/00060.
+def test_live_get_daily_raw_columns():
+    """get_daily for 11447650/00060 must return the time/value columns we rely on."""
+    from dataretrieval import waterdata
 
-    If get_dv returns empty (the DV endpoint is decommissioned in newer
-    dataretrieval), the test checks that _fetch_raw's IV fallback produces
-    valid daily data instead.
-    """
-    from dataretrieval import nwis
+    df, _ = waterdata.get_daily(
+        monitoring_location_id=f"USGS-{SITE}", parameter_code=PARAM_CD,
+        statistic_id="00003", time="2014-01-01/2014-01-31", skip_geometry=True,
+    )
+    assert len(df) > 0
+    assert {"time", "value"}.issubset(df.columns)
 
-    with usgs._ignore_dataretrieval_warnings():
-        df, _ = nwis.get_dv(
-            sites=SITE, start="2024-01-01", end="2024-01-31",
-            parameterCd=PARAM_CD, statCd="00003", multi_index=False,
-        )
-    if df is not None and len(df) > 0:
-        print(f"\nnwis.get_dv columns: {list(df.columns)}")
-        print(f"nwis.get_dv index type: {type(df.index).__name__}")
-        value_col = usgs._find_value_column(df, PARAM_CD)
-        assert value_col is not None, (
-            f"_find_value_column could not find '{PARAM_CD}' in: {list(df.columns)}"
-        )
-    else:
-        # DV endpoint decommissioned — verify the IV fallback path works
-        print("\nnwis.get_dv empty: testing IV-fallback path")
-        out = reader._fetch_raw(SITE, PARAM_CD, DV_DURATION, "2024-01-01", "2024-01-31")
-        assert len(out) > 0, "IV fallback also returned empty data"
-        assert isinstance(out.index, pd.DatetimeIndex)
+
+@pytest.mark.live
+def test_live_catalog_bbox(reader):
+    """A small live bbox catalog contains Freeport discharge with expected columns."""
+    catalog = reader.read_sites_catalog(
+        bbox="-121.6,38.4,-121.4,38.5", param_cds=[PARAM_CD]
+    )
+    assert set(usgs.CATALOG_COLUMNS).issubset(catalog.columns)
+    sub = catalog[(catalog["site_no"] == SITE) & (catalog["param_cd"] == PARAM_CD)]
+    assert set(sub["duration_code"]) == {"E", "D"}
 
 
 @pytest.mark.live

@@ -40,34 +40,46 @@ def pytest_collection_modifyitems(config, items):
 # ---------------------------------------------------------------------------
 
 def _fake_site_catalog_df():
-    """A minimal NWIS series-catalog frame (as get_info would return)."""
-    return pd.DataFrame(
+    """A minimal ``combined-metadata`` frame (as get_combined_metadata returns)."""
+    import geopandas as gpd
+
+    lon = [-121.5008, -121.5008, -121.2660, -121.2660]
+    lat = [38.4557, 38.4557, 37.6764, 37.6764]
+    return gpd.GeoDataFrame(
         {
-            "agency_cd": ["USGS", "USGS", "USGS"],
-            "site_no": ["11447650", "11447650", "11303500"],
-            "station_nm": [
+            "agency_code": ["USGS"] * 4,
+            "monitoring_location_number": ["11447650", "11447650", "11303500", "11303500"],
+            "monitoring_location_name": [
                 "SACRAMENTO R A FREEPORT CA",
                 "SACRAMENTO R A FREEPORT CA",
                 "SAN JOAQUIN R NR VERNALIS CA",
+                "SAN JOAQUIN R NR VERNALIS CA",
             ],
-            "site_tp_cd": ["ST", "ST", "ST"],
-            "dec_lat_va": [38.4557, 38.4557, 37.6764],
-            "dec_long_va": [-121.5008, -121.5008, -121.2660],
-            "huc_cd": ["18020111", "18020111", "18040003"],
-            "parm_cd": ["00060", "00060", "00065"],
-            "stat_cd": ["", "00003", ""],
-            "data_type_cd": ["uv", "dv", "uv"],
-            "begin_date": ["2007-10-01", "2007-10-01", "1996-01-01"],
-            "end_date": ["2024-09-30", "2024-09-30", "2024-09-30"],
-        }
+            "site_type_code": ["ST"] * 4,
+            "hydrologic_unit_code": ["180201630701", "180201630701", "180400030405", "180400030405"],
+            "parameter_code": ["00060", "00060", "00065", "00065"],
+            "statistic_id": ["00011", "00003", "00011", "00001"],
+            "data_type": [
+                "Continuous values", "Daily values", "Continuous values", "Daily values",
+            ],
+            "begin": pd.to_datetime(
+                ["2007-10-01", "1948-10-01", "1996-01-01", "1996-01-01"], utc=True
+            ),
+            "end": pd.to_datetime(
+                ["2024-09-30", "2015-09-30", "2024-09-30", "2024-09-30"], utc=True
+            ),
+            "sublocation_identifier": [None] * 4,
+        },
+        geometry=gpd.points_from_xy(lon, lat, crs="EPSG:4326"),
     )
 
 
 def _fake_iv_series(site_no, param_cd, start, end):
-    """A tz-aware (UTC) instantaneous-value frame like nwis.get_iv returns."""
+    """A tz-aware (UTC) instantaneous-value frame like get_continuous returns."""
     idx = pd.date_range(start, end, freq="15min", tz="UTC")
     vals = np.linspace(1000.0, 2000.0, len(idx))
-    return pd.DataFrame({param_cd: vals, f"{param_cd}_cd": ["A"] * len(idx)}, index=idx)
+    return pd.DataFrame({"time": idx, "value": vals})
+
 
 
 # ---------------------------------------------------------------------------
@@ -81,10 +93,16 @@ def reader(tmp_path):
 
 
 @pytest.fixture
+def fake_raw_catalog():
+    """A fresh raw ``combined-metadata`` frame."""
+    return _fake_site_catalog_df()
+
+
+@pytest.fixture
 def catalog_reader(reader, monkeypatch):
     """Reader whose site-service query returns the fake catalog frame."""
 
-    def _fake_fetch(self, nwis, param_cds, site_types, **major_filter):
+    def _fake_fetch(self, param_cds, site_types, **major_filter):
         return _fake_site_catalog_df()
 
     monkeypatch.setattr(usgs.Reader, "_fetch_site_catalog", _fake_fetch)

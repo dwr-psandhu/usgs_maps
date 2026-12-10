@@ -1,10 +1,11 @@
 # usgs_maps — Copilot Instructions
 
-**usgs_maps** is a Python toolkit for interactive visualization of **USGS NWIS**
-(National Water Information System) data. It caches a station/series catalog from
-the NWIS Site Service and serves time series from the Instantaneous Values (IV)
-and Daily Values (DV) services. It is a sibling of **cdec_maps** and is built on
-the reusable **dvue** Panel/HoloViews/GeoViews framework.
+**usgs_maps** is a Python toolkit for interactive visualization of **USGS water data**.
+It caches a station/series catalog from the USGS **Water Data API**
+(`combined-metadata` collection) and serves time series from its continuous
+(Instantaneous Values, IV) and daily (Daily Values, DV) collections. It is a
+sibling of **cdec_maps** and is built on the reusable **dvue**
+Panel/HoloViews/GeoViews framework.
 
 See [README.md](../README.md) for usage. Read `../../dvue/AGENTS.md` before
 changing any manager/catalog/reader behavior.
@@ -20,7 +21,8 @@ pip install -e .
 ```
 
 - Conda channels: `cadwr-dms` (for `vtools3`, `dvue`) + `conda-forge`.
-- `dataretrieval` (DOI-USGS) is the NWIS client; it is on conda-forge.
+- `dataretrieval` (DOI-USGS, `>=1.2`) is the USGS client (its `waterdata` module); it is on conda-forge.
+  The legacy `dataretrieval.nwis` module was removed upstream — do not use it.
 - Dynamic versioning via `setuptools_scm` — do not hand-edit `usgs_maps/_version.py`.
 
 ```bash
@@ -39,7 +41,7 @@ flake8 usgs_maps tests
 
 | Module | Role |
 |--------|------|
-| `usgs_maps/usgs.py` | **Core data layer**: `Reader` class — NWIS catalog + IV/DV retrieval, Parquet cache, gap-fill |
+| `usgs_maps/usgs.py` | **Core data layer**: `Reader` class — Water Data API catalog + IV/DV retrieval, Parquet cache, gap-fill |
 | `usgs_maps/usgsuimgr.py` | dvue integration: `USGSDataReferenceReader`, `USGSDataReference`, `USGSDataUIManager`, `USGSTimeSeriesPlotAction`, `show_usgs_ui()` |
 | `usgs_maps/readers.py` | dvue plugin: `register_readers()` → `ReaderRegistry.register("usgs", …)` |
 | `usgs_maps/maps.py` | Geo helpers: bbox/polygon filtering, lat/lon → GeoDataFrame |
@@ -55,28 +57,38 @@ CLI uses **click** (not argparse). The server entry `usgsui.py` uses argparse
 
 ---
 
-## NWIS / dataretrieval Conventions
+## Water Data API / dataretrieval Conventions
 
-### dataretrieval API (the `nwis` module)
-- `nwis.get_info(stateCd=/bBox=, parameterCd=[...], seriesCatalogOutput=True, siteType=)`
-  → `(GeoDataFrame, metadata)`. Series catalog columns: `agency_cd`, `site_no`,
-  `station_nm`, `site_tp_cd`, `dec_lat_va`, `dec_long_va`, `huc_cd`, `parm_cd`,
-  `stat_cd`, `data_type_cd`, `begin_date`, `end_date`. CRS is NAD83 (EPSG:4269);
-  we re-emit as WGS84 (EPSG:4326).
-- `nwis.get_iv(sites, start, end, parameterCd, multi_index=False)` → `(df, md)`.
-  Index is **tz-aware UTC**; value column is the param code (e.g. `"00060"`),
-  qualifier column is `"00060_cd"`.
-- `nwis.get_dv(sites, start, end, parameterCd, statCd="00003", multi_index=False)`.
-- bBox string format: `"west,south,east,north"`.
-- NWIS allows only **one state per request** — query each state separately and
-  concat.
+### dataretrieval API (the `waterdata` module)
+Location ids are `USGS-<site_no>`; the API returns `(df, metadata)`.
+- `waterdata.get_combined_metadata(state="CA" | bbox=[w, s, e, n], parameter_code=[...],
+  data_type=["Continuous values", "Daily values"], site_type_code=, skip_geometry=False,
+  limit=50000)` — one row per (location, parameter, statistic) series with both the
+  site columns (`monitoring_location_number`, `monitoring_location_name`,
+  `site_type_code`, `hydrologic_unit_code`, `agency_code`, `geometry`) and the series
+  columns (`parameter_code`, `statistic_id`, `data_type`, `begin`, `end`,
+  `sublocation_identifier`). Geometry is already WGS84 (EPSG:4326). `Reader._normalize_catalog`
+  maps this to `CATALOG_COLUMNS`: continuous series use statistic `00011`, daily series the
+  configured `stat_cd` (mean `00003`); non-USGS agencies are dropped; sublocation series of
+  one (site, param, duration) collapse to a single row spanning their periods.
+- `waterdata.get_continuous(monitoring_location_id, parameter_code, time="<start>Z/<end>Z")`
+  → IV. `time` is UTC ISO-8601; columns `time` (tz-aware UTC) and `value`.
+- `waterdata.get_daily(monitoring_location_id, parameter_code, statistic_id="00003",
+  time="YYYY-MM-DD/YYYY-MM-DD", skip_geometry=True)` → DV. `time` is a tz-naive date.
+- Each state is queried separately and concatenated; `API_USGS_PAT` (optional) raises
+  the rate limit.
+- Many sites (notably tidal ones, e.g. Freeport `11447650`) have no computed daily
+  values any more; `Reader._fetch_raw` falls back to the daily mean of the
+  instantaneous values when `get_daily` returns nothing.
 
-### dataretrieval deprecation warnings
-The `nwis` functions are deprecated (removal ~2027) but functional. They emit
-`DeprecationWarning`/`UserWarning`. Suppress with the
-`usgs._ignore_dataretrieval_warnings()` context manager around every call.
+### dataretrieval warnings
+Some calls emit `DeprecationWarning`/`UserWarning` (e.g. unparseable `begin` dates in
+the catalog). Suppress with the `usgs._ignore_dataretrieval_warnings()` context manager
+around every call.
 
 ### data_type_cd → duration_code mapping
+Water Data API `data_type` is mapped to the legacy `data_type_cd`:
+`{"Continuous values": "uv", "Daily values": "dv"}`, then
 `{"uv": "E", "iv": "E", "dv": "D"}` (uv = unit/instantaneous, dv = daily).
 Duration labels: `{"E": "instantaneous", "D": "daily"}`.
 
@@ -89,7 +101,7 @@ Preserve leading zeros everywhere (`site_no` like `"11447650"`, but many are
 `"0xxxxxxx"`). Read CSVs with `dtype={"site_no": str, ...}`. Never cast to int.
 
 ### IV timezone — convert UTC → Pacific, drop tz (Option A)
-NWIS IV timestamps are tz-aware UTC. Convert to `America/Los_Angeles`, then
+Continuous timestamps are tz-aware UTC. Convert to `America/Los_Angeles`, then
 `tz_localize(None)` to make tz-naive Pacific. Done by `usgs._to_pacific_naive`.
 This matches the vtools cosine-Lanczos tidal filter expectation (tz-naive).
 
