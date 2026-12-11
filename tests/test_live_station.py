@@ -111,7 +111,7 @@ class TestFetchRawOffline:
         assert isinstance(out.index, pd.DatetimeIndex)
         assert out.index.tz is None
         assert out.index[0] == pd.Timestamp("2024-01-01")
-        assert list(out.columns) == ["VALUE"]
+        assert list(out.columns) == usgs.SERIES_COLUMNS
         assert len(out) == len(frame)
 
     def test_continuous_uses_get_continuous_and_converts_to_pacific(self, reader, monkeypatch):

@@ -118,8 +118,9 @@ class TestDownloadAllSeries:
         def __init__(self):
             self.calls = []
 
-        def read_station_data(self, site_no, param_cd, duration_code, start, end):
+        def read_station_data(self, site_no, param_cd, duration_code, start, end, **kwargs):
             self.calls.append(site_no)
+            self.kwargs = kwargs
             if site_no == "bad":
                 raise RuntimeError("no data")
 
@@ -140,6 +141,29 @@ class TestDownloadAllSeries:
         assert (result["ok"], result["failed"]) == (2, 1)
         assert result["failed_items"] == ["bad/00060/E"]
         assert len(beats) == 3
+
+    def test_refetch_is_passed_through_and_provisional_refresh_forced(self):
+        catalog = pd.DataFrame(
+            {"site_no": ["1"], "param_cd": ["00060"], "duration_code": ["E"]}
+        )
+        reader = self.FakeReader()
+
+        usgs_cache_build.download_all_series(
+            reader, catalog, "2024-01-01", "2024-01-02", refetch="90D"
+        )
+
+        assert reader.kwargs == {"refetch": "90D", "refresh_provisional": True}
+
+    def test_bad_refetch_fails_before_downloading(self):
+        reader = self.FakeReader()
+        catalog = pd.DataFrame(
+            {"site_no": ["1"], "param_cd": ["00060"], "duration_code": ["E"]}
+        )
+
+        with pytest.raises(ValueError):
+            usgs_cache_build.download_all_series(reader, catalog, refetch="soon")
+
+        assert reader.calls == []
 
     def test_run_build_writes_status_under_lock(self, dbase, monkeypatch):
         catalog = pd.DataFrame(

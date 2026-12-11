@@ -22,6 +22,8 @@ import pandas as pd
 import holoviews as hv
 import param
 
+from holoviews import opts
+
 from dvue.catalog import DataReferenceReader, DataReference, DataCatalog
 from dvue.dataui import DataUI
 from dvue.tsdataui import TimeSeriesDataUIManager, TimeSeriesPlotAction
@@ -37,6 +39,12 @@ warnings.filterwarnings("ignore")
 hv.extension("bokeh")
 
 logger = logging.getLogger(__name__)
+
+#: ``DataFrame.attrs`` key holding the start of the trailing provisional run.
+PROVISIONAL_ATTR = "provisional_start"
+#: Provisional (not yet USGS-approved) data is drawn with this line/marker alpha.
+PROVISIONAL_ALPHA = 0.7
+_PROVISIONAL_COL = "provisional"
 
 __all__ = [
     "USGSDataReferenceReader",
@@ -104,11 +112,15 @@ class USGSDataReferenceReader(DataReferenceReader):
             empty.attrs["ptype"] = ptype
             return empty
 
+        # Carried as an attr (not a column) so dvue's data transforms leave it alone.
+        prov_start = usgs.provisional_start(df)
         df = df[["VALUE"]].copy()
         df.columns = [f"{site_no}/{param_nm}"]
         df = df[slice(df.first_valid_index(), df.last_valid_index())]
         df.attrs["unit"] = unit
         df.attrs["ptype"] = ptype
+        if prov_start is not None:
+            df.attrs[PROVISIONAL_ATTR] = prov_start
 
         # Resample to a regular frequency so the DatetimeIndex carries a freq
         # attribute — required by the vtools cosine_lanczos tidal filter.
@@ -489,6 +501,18 @@ class USGSDataUIManager(TimeSeriesDataUIManager):
     def get_data_actions(self):
         return super().get_data_actions()
 
+    def _process_curve_data(self, data, r, time_range):
+        prov_start = data.attrs.get(PROVISIONAL_ATTR)
+        processed = super()._process_curve_data(data, r, time_range)
+        if prov_start is not None and processed is not None:
+            if self.time_shift.strip():
+                try:
+                    prov_start = prov_start + pd.tseries.frequencies.to_offset(self.time_shift)
+                except Exception:
+                    pass
+            processed.attrs[PROVISIONAL_ATTR] = prov_start
+        return processed
+
     def create_curve(self, df, r, unit, file_index=None):
         file_index_label = f"{file_index}:" if file_index is not None else ""
         crvlabel = f'{file_index_label}{r["site_no"]}/{r["param_name"]}/{r["duration"]}'
@@ -496,7 +520,17 @@ class USGSDataUIManager(TimeSeriesDataUIManager):
         title = f'{r["param_name"]} @ {r["site_no"]} ({r["duration"]}/{r.get("station_nm", "")})'
         df_plot = df.iloc[:, [0]].copy()
         df_plot.index.name = "Time"
-        crv = hv.Curve(df_plot, label=crvlabel).redim(value=crvlabel)
+        prov_start = df.attrs.get(PROVISIONAL_ATTR)
+        if prov_start is None:
+            crv = hv.Curve(df_plot, label=crvlabel).redim(value=crvlabel)
+        else:
+            # The flag rides along as a second vdim until _apply_curve_styling
+            # splits the curve; the value stays the first column for range/hover code.
+            df_plot[_PROVISIONAL_COL] = (df_plot.index >= prov_start).astype(float)
+            crv = hv.Curve(
+                df_plot, kdims=["Time"], vdims=[df_plot.columns[0], _PROVISIONAL_COL],
+                label=crvlabel,
+            ).redim(value=crvlabel)
         return crv.opts(
             xlabel="Time",
             ylabel=ylabel,
@@ -505,6 +539,49 @@ class USGSDataUIManager(TimeSeriesDataUIManager):
             active_tools=["wheel_zoom"],
             tools=["hover"],
         )
+
+    def _apply_curve_styling(self, curve, row, *args):
+        """Draw the provisional part of a curve with reduced alpha.
+
+        The curve is split into an approved and a provisional curve (sharing a
+        boundary point so the line is continuous); both get the normal styling and
+        the provisional one is made semi-transparent.
+        """
+        data = curve.data
+        if not (isinstance(data, pd.DataFrame) and _PROVISIONAL_COL in data.columns):
+            return super()._apply_curve_styling(curve, row, *args)
+
+        is_prov = data[_PROVISIONAL_COL].to_numpy() > 0
+        value_col = data.columns[0]
+        approved = data.loc[~is_prov, [value_col]]
+        # include the last approved sample so the two lines join
+        prov_mask = is_prov | pd.Series(is_prov).shift(-1, fill_value=False).to_numpy()
+        provisional = data.loc[prov_mask, [value_col]]
+
+        parts = []
+        for part, label in (
+            (approved, curve.label),
+            (provisional, f"{curve.label} (provisional)"),
+        ):
+            if len(part) == 0:
+                continue
+            styled = super()._apply_curve_styling(
+                curve.clone(data=part, vdims=[value_col], label=label), row, *args
+            )
+            if part is provisional:
+                styled = styled.opts(
+                    opts.Curve(alpha=PROVISIONAL_ALPHA),
+                    opts.Scatter(alpha=PROVISIONAL_ALPHA),
+                )
+            parts.append(styled)
+        if not parts:
+            return super()._apply_curve_styling(
+                curve.clone(data=data[[value_col]], vdims=[value_col]), row, *args
+            )
+        styled = parts[0]
+        for extra in parts[1:]:
+            styled = styled * extra
+        return styled
 
     # geolocation / map methods ---------------------------------------
     def get_tooltips(self):

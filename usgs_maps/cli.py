@@ -54,15 +54,20 @@ def version_cmd():
 @click.option("--start", default=None, help="Series download start (YYYY-MM-DD).")
 @click.option("--end", default=None, help="Series download end (YYYY-MM-DD).")
 @click.option(
+    "--refetch", default=None,
+    help='Invalidate cached series data and fetch it again: a duration ("90D"), '
+         'a start date ("2024-10-01"), or "all". Provisional data is always refreshed.',
+)
+@click.option(
     "--download/--no-download", default=True,
     help="Download series into the cache after building the catalog.",
 )
 @click.option("--dbase-dir", default="usgs_db", show_default=True, help="Cache directory.")
 @click.option(
     "--config", "-c", default=None,
-    help="YAML/JSON config file (states, bbox, param_cds, site_types, start, end, download).",
+    help="YAML/JSON config file (states, bbox, param_cds, site_types, start, end, download, refetch).",
 )
-def build_cache_cmd(states, bbox, params, site_types, start, end, download, dbase_dir, config):
+def build_cache_cmd(states, bbox, params, site_types, start, end, refetch, download, dbase_dir, config):
     """Build the USGS catalog and optionally pre-download series data."""
     from usgs_maps import usgs_cache_build
 
@@ -76,6 +81,7 @@ def build_cache_cmd(states, bbox, params, site_types, start, end, download, dbas
         end=end,
         download=download,
         config=config,
+        refetch=refetch,
     )
 
 

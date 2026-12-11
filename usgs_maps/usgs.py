@@ -32,6 +32,7 @@ import os
 import time
 import warnings
 from contextlib import contextmanager
+from datetime import timedelta
 
 import param
 import pandas as pd
@@ -68,6 +69,90 @@ DEFAULT_PARAM_CDS = ["00060", "00065", "00010", "00095", "00400", "63680"]
 #: response; retry before giving up (delay grows by this many seconds per attempt).
 CATALOG_QUERY_ATTEMPTS = 3
 CATALOG_QUERY_RETRY_DELAY = 30
+
+# ---------------------------------------------------------------------------
+# Approval (provisional vs approved) handling
+# ---------------------------------------------------------------------------
+
+#: Columns of a cached series.  ``APPROVAL`` is ``"A"`` (approved) or ``"P"``
+#: (provisional); ``LAST_MODIFIED`` is the USGS revision time (tz-naive UTC).
+SERIES_COLUMNS = ["VALUE", "APPROVAL", "LAST_MODIFIED"]
+
+#: Provisional data is revised/approved by USGS over months.  A cache that holds
+#: provisional rows is re-fetched from the start of its provisional run (backed up
+#: by ``PROVISIONAL_MARGIN``) once the cache file is older than ``PROVISIONAL_TTL``
+#: (or immediately when a build job asks for it).
+PROVISIONAL_TTL = pd.Timedelta("12h")
+PROVISIONAL_MARGIN = pd.Timedelta("3D")
+
+#: Cache files written before approval was stored have no ``APPROVAL`` column.
+#: They are back-filled over this much recent history; older rows stay unknown.
+LEGACY_BACKFILL = pd.Timedelta("400D")
+
+
+def _empty_series() -> pd.DataFrame:
+    return pd.DataFrame(columns=SERIES_COLUMNS)
+
+
+def _approval_codes(status) -> list:
+    """Map ``approval_status`` strings to ``"A"``/``"P"`` (``None`` when unknown)."""
+    return [
+        None if pd.isna(s) else ("A" if str(s).strip().lower() == "approved" else "P")
+        for s in status
+    ]
+
+
+def provisional_start(df):
+    """Start of the trailing provisional run of a series, or ``None``.
+
+    USGS approves data in time order, so everything after the last non-provisional
+    row is provisional.  Returns ``None`` when ``APPROVAL`` is missing/unknown or
+    the latest data is approved.
+    """
+    if df is None or len(df) == 0 or "APPROVAL" not in df.columns:
+        return None
+    is_prov = (df["APPROVAL"] == "P").to_numpy()
+    if not is_prov[-1]:
+        return None
+    non_prov = (~is_prov).nonzero()[0]
+    first = non_prov[-1] + 1 if len(non_prov) else 0
+    return df.index[first]
+
+
+def resolve_refetch(refetch, now=None):
+    """Interpret a user ``refetch`` request as ``(start, everything)``.
+
+    ``refetch`` says how much of the cache to invalidate and fetch again:
+
+    * ``None`` -- nothing beyond the normal provisional refresh;
+    * a duration (``"30D"``, ``"12h"``, ``pd.Timedelta``) -- everything newer than
+      ``now - duration``;
+    * a date/``Timestamp`` (``"2024-10-01"``) -- everything from that date on;
+    * ``"all"`` -- drop the cached series entirely and fetch it again.
+
+    Returns ``(start, everything)``; ``start`` is ``None`` unless a duration/date
+    was given.
+    """
+    if refetch is None or (isinstance(refetch, str) and not refetch.strip()):
+        return None, False
+    now = pd.Timestamp.now() if now is None else pd.Timestamp(now)
+    if isinstance(refetch, str):
+        text = refetch.strip()
+        if text.lower() == "all":
+            return None, True
+        try:
+            return now - pd.Timedelta(text), False
+        except ValueError:
+            pass
+        refetch = text
+    if isinstance(refetch, timedelta):
+        return now - pd.Timedelta(refetch), False
+    try:
+        return pd.Timestamp(refetch), False
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"refetch must be a duration like '30D', a date, or 'all'; got {refetch!r}"
+        ) from None
 
 #: Legacy NWIS ``data_type_cd`` -> internal duration code.
 #: ``uv`` = unit (instantaneous) values; ``dv`` = daily values.
@@ -459,9 +544,15 @@ class Reader(param.Parameterized):
             inst = self._fetch_window(site_no, param_cd, "E", start, end)
             if not len(inst):
                 return inst
-            daily = inst.resample("D").mean()
+            # A day is provisional if any of its instantaneous values is.
+            inst = inst.assign(_prov=(inst["APPROVAL"] == "P"))
+            daily = inst.resample("D").agg(
+                {"VALUE": "mean", "_prov": "max", "LAST_MODIFIED": "max"}
+            )
+            daily["APPROVAL"] = daily.pop("_prov").map({True: "P", False: "A"})
+            daily = daily[SERIES_COLUMNS]
             daily.index.name = "datetime"
-            return daily.dropna()
+            return daily.dropna(subset=["VALUE"])
         return self._fetch_window(site_no, param_cd, duration_code, start, end)
 
     def _fetch_window(self, site_no, param_cd, duration_code, start, end) -> pd.DataFrame:
@@ -488,19 +579,33 @@ class Reader(param.Parameterized):
         except Exception as exc:
             logger.warning("fetch %s/%s/%s %s - %s failed: %s",
                            site_no, param_cd, duration_code, start, end, exc)
-            return pd.DataFrame(columns=["VALUE"])
+            return _empty_series()
 
         if df is None or len(df) == 0:
-            return pd.DataFrame(columns=["VALUE"])
+            return _empty_series()
         if "time" not in df.columns or "value" not in df.columns:
             logger.warning(
                 "_fetch_window %s/%s/%s: no time/value columns found in %s",
                 site_no, param_cd, duration_code, list(df.columns),
             )
-            return pd.DataFrame(columns=["VALUE"])
+            return _empty_series()
 
+        if "approval_status" in df.columns:
+            approval = _approval_codes(df["approval_status"])
+        else:
+            approval = [None] * len(df)
+        if "last_modified" in df.columns:
+            last_modified = (
+                pd.to_datetime(df["last_modified"], utc=True).dt.tz_localize(None).to_numpy()
+            )
+        else:
+            last_modified = pd.NaT
         out = pd.DataFrame(
-            {"VALUE": pd.to_numeric(df["value"], errors="coerce").to_numpy()},
+            {
+                "VALUE": pd.to_numeric(df["value"], errors="coerce").to_numpy(),
+                "APPROVAL": approval,
+                "LAST_MODIFIED": last_modified,
+            },
             index=pd.DatetimeIndex(pd.to_datetime(df["time"])),
         )
         out.index = _to_pacific_naive(out.index, self.output_tz)
@@ -529,7 +634,7 @@ class Reader(param.Parameterized):
         if duration_code == "D":
             # Single request for the whole range — no chunking needed for daily data.
             df = self._fetch_raw(site_no, param_cd, duration_code, stime, etime)
-            return df if df is not None else pd.DataFrame(columns=["VALUE"])
+            return df if df is not None else _empty_series()
 
         # Instantaneous: chunk by year so each request stays manageable.
         windows = []
@@ -552,27 +657,101 @@ class Reader(param.Parameterized):
 
         frames = [f for f in frames if f is not None and len(f)]
         if not frames:
-            return pd.DataFrame(columns=["VALUE"])
+            return _empty_series()
         df = pd.concat(frames)
         df = df[~df.index.duplicated(keep="last")].sort_index()
         return df
 
-    def read_station_data(self, site_no, param_cd, duration_code, start, end) -> pd.DataFrame:
+    def _cache_age(self, site_no, param_cd, duration_code) -> pd.Timedelta:
+        path = self.build_db_path(site_no, param_cd, duration_code)
+        return pd.Timestamp.now() - pd.Timestamp.fromtimestamp(os.path.getmtime(path))
+
+    def _revalidation_start(
+        self, df, site_no, param_cd, duration_code, refetch_from, refresh_provisional
+    ):
+        """Earliest time of the cache that must be fetched again, or ``None``.
+
+        Combines the user's ``refetch_from`` with the provisional refresh: the
+        trailing provisional run (or, for a cache written before approval was
+        stored, the last ``LEGACY_BACKFILL``).  The provisional refresh runs when
+        forced (``refresh_provisional=True``) or when the cache file is older than
+        ``PROVISIONAL_TTL`` (``None``); never when ``False``.
+        """
+        starts = [] if refetch_from is None else [refetch_from]
+        if refresh_provisional is not False and (
+            refresh_provisional
+            or self._cache_age(site_no, param_cd, duration_code) > PROVISIONAL_TTL
+        ):
+            if "APPROVAL" not in df.columns:
+                starts.append(max(df.index.min(), pd.Timestamp.now() - LEGACY_BACKFILL))
+            else:
+                prov = provisional_start(df)
+                if prov is not None:
+                    starts.append(min(prov, df.index.max() - PROVISIONAL_MARGIN))
+        return min(starts) if starts else None
+
+    def read_station_data(
+        self,
+        site_no,
+        param_cd,
+        duration_code,
+        start,
+        end,
+        refetch=None,
+        refresh_provisional=None,
+    ) -> pd.DataFrame:
         """Return cached series for a site/param/duration, gap-filling from the API.
 
         Mirrors the ``cdec_maps`` caching strategy: load whatever is cached,
         fetch only the missing head/tail windows, persist, and return the
-        requested slice.
+        requested slice with ``VALUE``, ``APPROVAL`` (``"A"``/``"P"``) and
+        ``LAST_MODIFIED`` columns.
+
+        Provisional data is later revised by USGS, so cached provisional rows are
+        fetched again and replaced (see ``refresh_provisional``).
+
+        Parameters
+        ----------
+        refetch : str, timedelta, Timestamp or None
+            How much of the cache to invalidate and fetch again, regardless of
+            approval: a duration (``"30D"`` = the last 30 days), a start date
+            (``"2024-10-01"``), or ``"all"`` to drop the cached series.  See
+            :func:`resolve_refetch`.  ``"all"`` re-fetches only the requested
+            ``start``/``end`` window; earlier history is re-filled on demand.
+        refresh_provisional : bool or None
+            ``True`` always re-fetches from the start of the cached provisional
+            run (what a scheduled build wants); ``None`` does so only when the
+            cache file is older than ``PROVISIONAL_TTL``; ``False`` never does.
         """
         stime = pd.to_datetime(start)
         etime = pd.to_datetime(end)
+        refetch_from, refetch_all = resolve_refetch(refetch)
         try:
             df = self.load_from_db(site_no, param_cd, duration_code)
         except Exception:
             df = None
+        previous = df if refetch_all else None
+        if refetch_all:
+            df = None
 
         if df is not None and len(df):
             needs_saving = False
+            rv_start = self._revalidation_start(
+                df, site_no, param_cd, duration_code, refetch_from, refresh_provisional
+            )
+            if rv_start is not None:
+                fresh = self._fetch_data(
+                    site_no, param_cd, duration_code, rv_start, max(etime, df.index.max())
+                )
+                if len(fresh):
+                    # Replace (not merge) so values USGS deleted or revised disappear;
+                    # rows before the first fresh row are kept in case the request partly failed.
+                    cut = max(rv_start, fresh.index.min())
+                    df = pd.concat([df[df.index < cut], fresh]).sort_index()
+                    needs_saving = True
+                else:
+                    # Don't retry on every read while the API is unavailable.
+                    os.utime(self.build_db_path(site_no, param_cd, duration_code))
             if stime < df.index.min():
                 head = self._fetch_data(
                     site_no, param_cd, duration_code, start, df.index.min()
@@ -593,9 +772,11 @@ class Reader(param.Parameterized):
             df = self._fetch_data(site_no, param_cd, duration_code, start, end)
             if len(df):
                 self.save_to_db(df, site_no, param_cd, duration_code)
+            elif previous is not None:
+                df = previous
 
         if df is None or len(df) == 0:
-            return pd.DataFrame(columns=["VALUE"])
+            return _empty_series()
         return df.loc[stime:etime]
 
 

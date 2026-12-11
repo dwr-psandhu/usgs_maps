@@ -14,6 +14,7 @@ config file (see :func:`load_build_config`).  Example YAML::
     start: "2020-01-01"                # optional; for series pre-download
     end: "2024-12-31"
     download: true                     # download series, not just the catalog
+    refetch: 90D                       # optional; re-fetch cache newer than 90 days (or a date, or "all")                     # download series, not just the catalog
 """
 
 from __future__ import annotations
@@ -97,12 +98,20 @@ def build_catalog(
         return catalog
 
 
-def download_all_series(reader, catalog, start=None, end=None, heartbeat=None):
+def download_all_series(
+    reader, catalog, start=None, end=None, heartbeat=None, refetch=None
+):
     """Download every catalog series into the Parquet cache (gap-filling).
+
+    Cached provisional data is always re-fetched so USGS revisions and approvals
+    reach the cache.  *refetch* (see :func:`usgs.resolve_refetch`) additionally
+    invalidates part of every cached series: a duration (``"90D"``), a start date,
+    or ``"all"``.
 
     Returns ``{"ok", "failed", "failed_items"}``; *heartbeat* (if given) is called
     after each series so a build lock stays fresh.
     """
+    usgs.resolve_refetch(refetch)  # fail on a bad value before touching any series
     if end is None:
         end = pd.Timestamp.now().strftime("%Y-%m-%d")
     if start is None:
@@ -117,6 +126,8 @@ def download_all_series(reader, catalog, start=None, end=None, heartbeat=None):
                 str(row["duration_code"]),
                 start,
                 end,
+                refetch=refetch,
+                refresh_provisional=True,
             )
             return True, None
         except Exception as exc:
@@ -169,11 +180,14 @@ def run_build(
     end=None,
     download=True,
     config=None,
+    refetch=None,
 ):
     """Top-level cache build: catalog (+ optional series download).
 
     Parameters mirror the CLI flags; ``config`` (a path) overrides defaults and
     is itself overridden by any explicitly-passed keyword arguments.
+    ``refetch`` invalidates cached series data newer than a duration/date, or
+    all of it (see :func:`download_all_series`).
     """
     cfg = {}
     if config:
@@ -185,6 +199,7 @@ def run_build(
     site_types = site_types if site_types else cfg.get("site_types")
     start = start if start else cfg.get("start")
     end = end if end else cfg.get("end")
+    refetch = refetch if refetch else cfg.get("refetch")
     if config and "download" in cfg and download is True:
         download = bool(cfg.get("download"))
 
@@ -199,7 +214,9 @@ def run_build(
         heartbeat()
         if not download:
             return {}
-        return download_all_series(reader, built["catalog"], start, end, heartbeat)
+        return download_all_series(
+            reader, built["catalog"], start, end, heartbeat, refetch=refetch
+        )
 
     build_job.run_locked_build(dbase_dir, build, name="usgs")
     return built["catalog"]

@@ -116,9 +116,12 @@ def data_reader(reader, monkeypatch):
     def _fake_fetch_raw(self, site_no, param_cd, duration_code, start, end):
         idx = pd.date_range(start, end, freq="15min", tz="UTC")
         if len(idx) == 0:
-            return pd.DataFrame(columns=["VALUE"])
+            return usgs._empty_series()
         vals = np.linspace(1000.0, 2000.0, len(idx))
-        out = pd.DataFrame({"VALUE": vals}, index=idx)
+        out = pd.DataFrame(
+            {"VALUE": vals, "APPROVAL": "A", "LAST_MODIFIED": pd.Timestamp("2024-06-01")},
+            index=idx,
+        )
         out.index = usgs._to_pacific_naive(out.index, self.output_tz)
         out.index.name = "datetime"
         out = out[~out.index.duplicated(keep="last")].sort_index()

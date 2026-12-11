@@ -73,7 +73,31 @@ site_types: ST                     # optional site type code filter
 start: "2020-01-01"
 end: "2024-12-31"
 download: true
+refetch: 90D                       # optional: see "Provisional data" below
 ```
+
+## Provisional data
+
+USGS data for recent periods is *provisional* and is revised, then approved, later.
+The cache stores `VALUE`, `APPROVAL` (`A` approved / `P` provisional) and
+`LAST_MODIFIED` for every sample. Plots draw the provisional part of a series with
+alpha 0.7 (legend entry "... (provisional)") and the approved part opaque.
+
+Cached provisional rows are fetched again and replaced so the cache follows USGS
+revisions: every `build-cache` run does it, and a read of a cache file older than 12
+hours does it too. A cache written before approval was stored is back-filled over its
+last 400 days the first time it is refreshed.
+
+`--refetch` (or `refetch:` in the config) invalidates more of the cache for *all*
+series, approved or not, and fetches it again:
+
+```bash
+usgs_maps build-cache --state ca --refetch 90D          # the last 90 days
+usgs_maps build-cache --state ca --refetch 2024-10-01   # from a date on
+usgs_maps build-cache --state ca --refetch all          # drop cached series; refetch --start/--end
+```
+
+The same is available in code as `Reader.read_station_data(..., refetch=..., refresh_provisional=...)`.
 
 ## Run the dashboard
 
