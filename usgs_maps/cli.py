@@ -59,15 +59,27 @@ def version_cmd():
          'a start date ("2024-10-01"), or "all". Provisional data is always refreshed.',
 )
 @click.option(
+    "--max-requests-per-hour", type=int, default=None,
+    help="Cap on USGS API requests per hour during the download "
+         "(default 800; the API key allows 1000).",
+)
+@click.option(
+    "--max-runtime-hours", type=float, default=None,
+    help="Stop downloading after this many hours; unfinished series are picked up "
+         "first by the next run (default 7).",
+)
+@click.option(
     "--download/--no-download", default=True,
     help="Download series into the cache after building the catalog.",
 )
 @click.option("--dbase-dir", default="usgs_db", show_default=True, help="Cache directory.")
 @click.option(
     "--config", "-c", default=None,
-    help="YAML/JSON config file (states, bbox, param_cds, site_types, start, end, download, refetch).",
+    help="YAML/JSON config file (states, bbox, param_cds, site_types, start, end, download, "
+         "refetch, max_requests_per_hour, max_runtime_hours).",
 )
-def build_cache_cmd(states, bbox, params, site_types, start, end, refetch, download, dbase_dir, config):
+def build_cache_cmd(states, bbox, params, site_types, start, end, refetch,
+                    max_requests_per_hour, max_runtime_hours, download, dbase_dir, config):
     """Build the USGS catalog and optionally pre-download series data."""
     from usgs_maps import usgs_cache_build
 
@@ -82,6 +94,8 @@ def build_cache_cmd(states, bbox, params, site_types, start, end, refetch, downl
         download=download,
         config=config,
         refetch=refetch,
+        max_requests_per_hour=max_requests_per_hour,
+        max_runtime_hours=max_runtime_hours,
     )
 
 

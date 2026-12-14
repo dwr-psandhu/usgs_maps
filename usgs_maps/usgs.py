@@ -27,8 +27,10 @@ Conventions
 
 from __future__ import annotations
 
+import collections
 import logging
 import os
+import threading
 import time
 import warnings
 from contextlib import contextmanager
@@ -227,6 +229,96 @@ def _ignore_dataretrieval_warnings():
         yield
 
 
+
+# ---------------------------------------------------------------------------
+# API request budget (rate limiting)
+# ---------------------------------------------------------------------------
+
+#: The Water Data API allows 1000 requests per hour per key.  A cache build keeps
+#: below that, leaving headroom for the web app, which may share the key.
+DEFAULT_MAX_REQUESTS_PER_HOUR = int(os.environ.get("USGS_MAX_REQUESTS_PER_HOUR", 800))
+
+#: HTTP requests one ``get_daily`` call makes (the data and a schema lookup; a
+#: ``get_continuous`` call makes one), measured against dataretrieval 1.5.
+DAILY_CALL_REQUESTS = 2
+
+
+class FetchError(RuntimeError):
+    """A Water Data API request failed (after retries); the cached data is still valid."""
+
+
+class BudgetExhausted(FetchError):
+    """The request budget cannot be spent before its deadline; the work is deferred."""
+
+
+class RequestBudget:
+    """Thread-safe sliding-window cap on API requests.
+
+    :meth:`acquire` blocks until a request may be made without exceeding
+    ``max_requests`` per ``window`` seconds, and while the budget is paused after a
+    429.  When a ``deadline`` (``clock()`` value) is set, waiting past it raises
+    :class:`BudgetExhausted` instead, so a time-boxed build stops cleanly.
+    """
+
+    def __init__(self, max_requests, window=3600.0, deadline=None,
+                 clock=time.monotonic, sleep=time.sleep):
+        if max_requests < 1:
+            raise ValueError("max_requests must be at least 1")
+        self.max_requests = int(max_requests)
+        self.window = float(window)
+        self.deadline = deadline
+        self._clock = clock
+        self._sleep = sleep
+        self._stamps = collections.deque()
+        self._blocked_until = 0.0
+        self._lock = threading.Lock()
+
+    def _check_deadline(self, now, wait):
+        if self.deadline is not None and now + wait > self.deadline:
+            raise BudgetExhausted("request budget exhausted before the deadline")
+
+    def acquire(self, cost=1) -> None:
+        """Wait for, then spend, ``cost`` requests of the budget."""
+        cost = min(int(cost), self.max_requests)
+        while True:
+            with self._lock:
+                now = self._clock()
+                while self._stamps and now - self._stamps[0] >= self.window:
+                    self._stamps.popleft()
+                wait = max(0.0, self._blocked_until - now)
+                if wait == 0.0:
+                    if len(self._stamps) + cost <= self.max_requests:
+                        self._stamps.extend([now] * cost)
+                        return
+                    # the oldest requests that must leave the window to make room
+                    wait = self._stamps[len(self._stamps) + cost - self.max_requests - 1] \
+                        + self.window - now
+                self._check_deadline(now, wait)
+            self._sleep(wait)
+
+    def pause(self, seconds) -> None:
+        """Hold every :meth:`acquire` for ``seconds`` (after the server said 429)."""
+        with self._lock:
+            now = self._clock()
+            self._check_deadline(now, seconds)
+            self._blocked_until = max(self._blocked_until, now + seconds)
+
+
+def _rate_limited(exc):
+    """``(is_429, retry_after_seconds)`` for an exception raised by dataretrieval."""
+    seen = exc
+    for _ in range(5):
+        if seen is None:
+            break
+        if getattr(seen, "status_code", None) == 429 or type(seen).__name__ in (
+            "RateLimited", "QuotaExhausted"
+        ):
+            retry_after = getattr(exc, "retry_after", None) or getattr(seen, "retry_after", None)
+            return True, retry_after
+        seen = seen.__cause__ or seen.__context__
+    return False, None
+
+
 class Reader(param.Parameterized):
     """Reads the USGS site catalog and time series via the Water Data API.
 
@@ -239,14 +331,27 @@ class Reader(param.Parameterized):
         conversion so the returned index is tz-naive Pacific local time.
     stat_cd : str
         Statistic code used for Daily Values (default ``"00003"`` = mean).
+    request_budget : RequestBudget or None
+        When set, every series request waits for the budget first (cache builds).
+    rate_limit_retries, rate_limit_max_wait : int, float
+        How often, and for how long at most (seconds), a request that got HTTP 429 is
+        retried.  The defaults keep an interactive read short; cache builds raise them.
     """
 
     dbase_dir = param.String(default="usgs_db", allow_None=False)
     output_tz = param.String(default=OUTPUT_TZ, allow_None=False)
     stat_cd = param.String(default=DEFAULT_STAT_CD, allow_None=False)
+    request_budget = param.Parameter(default=None)
+    rate_limit_retries = param.Integer(default=1, bounds=(0, None))
+    rate_limit_max_wait = param.Number(default=15.0, bounds=(0, None))
+
+    #: After a failed interactive refresh, serve the cache without calling the API
+    #: again for this long.
+    FAILURE_BACKOFF = pd.Timedelta("10min")
 
     def __init__(self, dbase_dir="usgs_db", output_tz=OUTPUT_TZ, stat_cd=DEFAULT_STAT_CD):
         super().__init__(dbase_dir=dbase_dir, output_tz=output_tz, stat_cd=stat_cd)
+        self._failed_until = {}
         ensure_dir_exists(self.dbase_dir)
 
     # ------------------------------------------------------------------
@@ -555,31 +660,65 @@ class Reader(param.Parameterized):
             return daily.dropna(subset=["VALUE"])
         return self._fetch_window(site_no, param_cd, duration_code, start, end)
 
+    def _api_call(self, label, func, *, cost=1, **kwargs):
+        """Call a ``dataretrieval.waterdata`` getter within the request budget.
+
+        ``cost`` is the number of HTTP requests the call makes.  HTTP 429 is retried
+        (waiting out ``Retry-After``, or backing off) up to
+        :attr:`rate_limit_retries` times, holding the whole budget while waiting.
+        Any failure is raised as :class:`FetchError`.
+        """
+        attempt = 0
+        while True:
+            if self.request_budget is not None:
+                self.request_budget.acquire(cost)
+            try:
+                with _ignore_dataretrieval_warnings():
+                    return func(**kwargs)
+            except Exception as exc:
+                limited, retry_after = _rate_limited(exc)
+                if limited and attempt < self.rate_limit_retries:
+                    attempt += 1
+                    wait = retry_after or min(60.0 * 2 ** (attempt - 1), self.rate_limit_max_wait)
+                    if wait <= self.rate_limit_max_wait:
+                        logger.warning("%s rate limited (HTTP 429); retry %d in %.0fs",
+                                       label, attempt, wait)
+                        if self.request_budget is not None:
+                            self.request_budget.pause(wait)
+                        else:
+                            time.sleep(wait)
+                        continue
+                raise FetchError(f"{label} failed: {exc}") from exc
+
     def _fetch_window(self, site_no, param_cd, duration_code, start, end) -> pd.DataFrame:
-        """One Water Data API request (daily or continuous) as a ``VALUE`` frame."""
+        """One Water Data API request (daily or continuous) as a ``VALUE`` frame.
+
+        Raises :class:`FetchError` when the request fails; an empty frame means the
+        API returned no data.
+        """
         from dataretrieval import waterdata
 
         location_id = f"{_AGENCY_PREFIX}-{site_no}"
-        try:
-            with _ignore_dataretrieval_warnings():
-                if duration_code == "D":
-                    df, _ = waterdata.get_daily(
-                        monitoring_location_id=location_id,
-                        parameter_code=param_cd,
-                        statistic_id=self.stat_cd,
-                        time=_daily_time_window(start, end),
-                        skip_geometry=True,
-                    )
-                else:
-                    df, _ = waterdata.get_continuous(
-                        monitoring_location_id=location_id,
-                        parameter_code=param_cd,
-                        time=_continuous_time_window(start, end, self.output_tz),
-                    )
-        except Exception as exc:
-            logger.warning("fetch %s/%s/%s %s - %s failed: %s",
-                           site_no, param_cd, duration_code, start, end, exc)
-            return _empty_series()
+        label = f"fetch {site_no}/{param_cd}/{duration_code} {start} - {end}"
+        if duration_code == "D":
+            df, _ = self._api_call(
+                label,
+                waterdata.get_daily,
+                cost=DAILY_CALL_REQUESTS,
+                monitoring_location_id=location_id,
+                parameter_code=param_cd,
+                statistic_id=self.stat_cd,
+                time=_daily_time_window(start, end),
+                skip_geometry=True,
+            )
+        else:
+            df, _ = self._api_call(
+                label,
+                waterdata.get_continuous,
+                monitoring_location_id=location_id,
+                parameter_code=param_cd,
+                time=_continuous_time_window(start, end, self.output_tz),
+            )
 
         if df is None or len(df) == 0:
             return _empty_series()
@@ -699,6 +838,7 @@ class Reader(param.Parameterized):
         end,
         refetch=None,
         refresh_provisional=None,
+        raise_on_error=False,
     ) -> pd.DataFrame:
         """Return cached series for a site/param/duration, gap-filling from the API.
 
@@ -722,58 +862,82 @@ class Reader(param.Parameterized):
             ``True`` always re-fetches from the start of the cached provisional
             run (what a scheduled build wants); ``None`` does so only when the
             cache file is older than ``PROVISIONAL_TTL``; ``False`` never does.
+        raise_on_error : bool
+            When the API cannot be reached (rate limit, outage) the cached data is
+            returned as the best available and nothing is overwritten.  With
+            ``raise_on_error`` the :class:`FetchError` is raised instead, after
+            saving whatever part of the update did succeed (cache builds use this
+            to count failures).  Interactive reads (``False``) do not call the API
+            again for :attr:`FAILURE_BACKOFF` after a failure.
         """
         stime = pd.to_datetime(start)
         etime = pd.to_datetime(end)
         refetch_from, refetch_all = resolve_refetch(refetch)
+        key = (site_no, param_cd, duration_code)
         try:
             df = self.load_from_db(site_no, param_cd, duration_code)
         except Exception:
             df = None
+        if (
+            not raise_on_error
+            and df is not None
+            and len(df)
+            and pd.Timestamp.now() < self._failed_until.get(key, pd.Timestamp.min)
+        ):
+            return df.loc[stime:etime]
         previous = df if refetch_all else None
         if refetch_all:
             df = None
 
-        if df is not None and len(df):
+        needs_saving = False
+        error = None
+        try:
+            if df is not None and len(df):
+                rv_start = self._revalidation_start(
+                    df, site_no, param_cd, duration_code, refetch_from, refresh_provisional
+                )
+                if rv_start is not None:
+                    fresh = self._fetch_data(
+                        site_no, param_cd, duration_code, rv_start, max(etime, df.index.max())
+                    )
+                    if len(fresh):
+                        # Replace (not merge) so values USGS deleted or revised disappear;
+                        # rows before the first fresh row are kept in case the request partly failed.
+                        cut = max(rv_start, fresh.index.min())
+                        df = pd.concat([df[df.index < cut], fresh]).sort_index()
+                        needs_saving = True
+                    else:
+                        # Checked and nothing new: don't check again on every read.
+                        os.utime(self.build_db_path(site_no, param_cd, duration_code))
+                if stime < df.index.min():
+                    head = self._fetch_data(
+                        site_no, param_cd, duration_code, start, df.index.min()
+                    )
+                    if len(head):
+                        df = head.combine_first(df)
+                        needs_saving = True
+                if etime > df.index.max():
+                    tail = self._fetch_data(
+                        site_no, param_cd, duration_code, df.index.max(), end
+                    )
+                    if len(tail):
+                        df = tail.combine_first(df)
+                        needs_saving = True
+            else:
+                df = self._fetch_data(site_no, param_cd, duration_code, start, end)
+                needs_saving = len(df) > 0
+        except FetchError as exc:
+            error = exc
+        if (df is None or len(df) == 0) and previous is not None:
+            df = previous
             needs_saving = False
-            rv_start = self._revalidation_start(
-                df, site_no, param_cd, duration_code, refetch_from, refresh_provisional
-            )
-            if rv_start is not None:
-                fresh = self._fetch_data(
-                    site_no, param_cd, duration_code, rv_start, max(etime, df.index.max())
-                )
-                if len(fresh):
-                    # Replace (not merge) so values USGS deleted or revised disappear;
-                    # rows before the first fresh row are kept in case the request partly failed.
-                    cut = max(rv_start, fresh.index.min())
-                    df = pd.concat([df[df.index < cut], fresh]).sort_index()
-                    needs_saving = True
-                else:
-                    # Don't retry on every read while the API is unavailable.
-                    os.utime(self.build_db_path(site_no, param_cd, duration_code))
-            if stime < df.index.min():
-                head = self._fetch_data(
-                    site_no, param_cd, duration_code, start, df.index.min()
-                )
-                if len(head):
-                    df = head.combine_first(df)
-                    needs_saving = True
-            if etime > df.index.max():
-                tail = self._fetch_data(
-                    site_no, param_cd, duration_code, df.index.max(), end
-                )
-                if len(tail):
-                    df = tail.combine_first(df)
-                    needs_saving = True
-            if needs_saving:
-                self.save_to_db(df, site_no, param_cd, duration_code)
-        else:
-            df = self._fetch_data(site_no, param_cd, duration_code, start, end)
-            if len(df):
-                self.save_to_db(df, site_no, param_cd, duration_code)
-            elif previous is not None:
-                df = previous
+        if needs_saving:
+            self.save_to_db(df, site_no, param_cd, duration_code)
+        if error is not None:
+            if raise_on_error:
+                raise error
+            logger.warning("%s/%s/%s: using cached data, refresh failed: %s", *key, error)
+            self._failed_until[key] = pd.Timestamp.now() + self.FAILURE_BACKOFF
 
         if df is None or len(df) == 0:
             return _empty_series()

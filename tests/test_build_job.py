@@ -152,7 +152,9 @@ class TestDownloadAllSeries:
             reader, catalog, "2024-01-01", "2024-01-02", refetch="90D"
         )
 
-        assert reader.kwargs == {"refetch": "90D", "refresh_provisional": True}
+        assert reader.kwargs == {
+            "refetch": "90D", "refresh_provisional": True, "raise_on_error": True
+        }
 
     def test_bad_refetch_fails_before_downloading(self):
         reader = self.FakeReader()
@@ -179,3 +181,68 @@ class TestDownloadAllSeries:
         assert out is catalog
         status = json.loads(open(os.path.join(dbase, build_job.STATUS_NAME)).read())
         assert status["state"] == "success" and status["ok"] == 1
+
+
+class TestPacedDownload:
+    """Series are throttled, stalest first, and left for the next run when time is up."""
+
+    class PacedReader:
+        def __init__(self, tmp_path, outcomes):
+            self.tmp_path = tmp_path
+            self.outcomes = outcomes
+            self.order = []
+            self.request_budget = None
+
+        def build_db_path(self, site_no, param_cd, duration_code):
+            return str(self.tmp_path / f"{site_no}.prq")
+
+        def read_station_data(self, site_no, *a, **k):
+            self.order.append(site_no)
+            outcome = self.outcomes.get(site_no)
+            if outcome == "fail":
+                raise usgs.FetchError("HTTP 429")
+            if outcome == "defer":
+                raise usgs.BudgetExhausted("out of time")
+
+    def _catalog(self, sites):
+        return pd.DataFrame(
+            {"site_no": sites, "param_cd": "00060", "duration_code": "E"}
+        )
+
+    def test_stalest_cache_files_are_processed_first(self, tmp_path):
+        for site, age in (("new", 10), ("old", 5000), ("mid", 500)):
+            path = tmp_path / f"{site}.prq"
+            path.write_bytes(b"")
+            t = time.time() - age
+            os.utime(path, (t, t))
+        reader = self.PacedReader(tmp_path, {})
+
+        usgs_cache_build.download_all_series(
+            reader, self._catalog(["new", "mid", "none", "old"]), "2024-01-01", "2024-01-02"
+        )
+
+        # a missing file is the stalest of all
+        assert reader.order[0] == "none"
+        assert reader.order[1:] == ["old", "mid", "new"]
+
+    def test_fetch_failures_count_as_failed_and_deferred_work_does_not(self, tmp_path):
+        reader = self.PacedReader(tmp_path, {"b": "fail", "c": "defer"})
+
+        result = usgs_cache_build.download_all_series(
+            reader, self._catalog(["a", "b", "c"]), "2024-01-01", "2024-01-02"
+        )
+
+        assert (result["ok"], result["failed"], result["deferred"]) == (1, 1, 1)
+        assert result["failed_items"] == ["b/00060/E"]
+
+    def test_reader_is_given_a_request_budget(self, tmp_path):
+        reader = self.PacedReader(tmp_path, {})
+
+        usgs_cache_build.download_all_series(
+            reader, self._catalog(["a"]), "2024-01-01", "2024-01-02",
+            max_requests_per_hour=120, max_runtime_hours=2,
+        )
+
+        assert reader.request_budget.max_requests == 120
+        assert reader.request_budget.deadline is not None
+        assert reader.rate_limit_retries == usgs_cache_build.BUILD_RATE_LIMIT_RETRIES

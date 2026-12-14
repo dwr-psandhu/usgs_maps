@@ -214,7 +214,9 @@ class TestFetchRawOffline:
         assert "VALUE" in out.columns
 
     @pytest.mark.parametrize("duration", [DV_DURATION, IV_DURATION])
-    def test_request_error_returns_empty_and_is_logged(self, reader, monkeypatch, caplog, duration):
+    def test_request_error_is_raised_as_fetch_error_and_cache_survives(
+        self, reader, monkeypatch, duration
+    ):
         import dataretrieval.waterdata as waterdata
 
         def boom(**kw):
@@ -223,11 +225,12 @@ class TestFetchRawOffline:
         monkeypatch.setattr(waterdata, "get_daily", boom)
         monkeypatch.setattr(waterdata, "get_continuous", boom)
 
-        with caplog.at_level("WARNING", logger=usgs.logger.name):
-            out = reader._fetch_raw(SITE, PARAM_CD, duration, "2024-01-01", "2024-01-02")
+        with pytest.raises(usgs.FetchError, match="service unavailable"):
+            reader._fetch_raw(SITE, PARAM_CD, duration, "2024-01-01", "2024-01-02")
 
+        # an interactive read treats it as "no fresh data" instead of failing
+        out = reader.read_station_data(SITE, PARAM_CD, duration, "2024-01-01", "2024-01-02")
         assert len(out) == 0
-        assert "service unavailable" in caplog.text
 
 
 # ===========================================================================

@@ -304,3 +304,216 @@ def test_cache_without_approval_column_is_backfilled_when_stale(reader, monkeypa
 
     assert calls[0] == legacy.index[0]  # history is shorter than LEGACY_BACKFILL
     assert "APPROVAL" in df.columns and (df["VALUE"] == 3.0).all()
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting: request budget, 429 retry, keeping the cache on failure
+# ---------------------------------------------------------------------------
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _budget(max_requests, clock, **kw):
+    return usgs.RequestBudget(max_requests, window=100.0, clock=clock, sleep=clock.sleep, **kw)
+
+
+def test_budget_blocks_until_the_window_frees_a_slot():
+    clock = _FakeClock()
+    budget = _budget(2, clock)
+
+    budget.acquire()
+    clock.now = 30.0
+    budget.acquire()
+    budget.acquire()  # third request waits for the first to leave the window
+
+    assert clock.sleeps == [70.0]
+
+
+def test_budget_charges_the_cost_of_a_multi_request_call():
+    clock = _FakeClock()
+    budget = _budget(4, clock)
+
+    budget.acquire(2)
+    clock.now = 10.0
+    budget.acquire(2)
+    budget.acquire(2)  # needs both of the first call's requests to leave the window
+
+    assert clock.sleeps == [90.0]
+
+
+def test_daily_calls_are_charged_for_their_schema_request(reader, monkeypatch):
+    import dataretrieval.waterdata as waterdata
+
+    spent = []
+    clock = _FakeClock()
+    budget = _budget(100, clock)
+    monkeypatch.setattr(budget, "acquire", spent.append)
+    reader.request_budget = budget
+    frame = pd.DataFrame(columns=["time", "value"])
+    monkeypatch.setattr(waterdata, "get_daily", lambda **kw: (frame, None))
+    monkeypatch.setattr(waterdata, "get_continuous", lambda **kw: (frame, None))
+
+    reader._fetch_window("11447650", "00060", "D", "2024-01-01", "2024-01-02")
+    reader._fetch_window("11447650", "00060", "E", "2024-01-01", "2024-01-02")
+
+    assert spent == [usgs.DAILY_CALL_REQUESTS, 1]
+
+
+def test_budget_pause_holds_back_every_request():
+    clock = _FakeClock()
+    budget = _budget(10, clock)
+
+    budget.pause(45.0)
+    budget.acquire()
+
+    assert clock.sleeps == [45.0]
+
+
+def test_budget_raises_instead_of_waiting_past_the_deadline():
+    clock = _FakeClock()
+    budget = _budget(1, clock, deadline=50.0)
+    budget.acquire()
+
+    with pytest.raises(usgs.BudgetExhausted):
+        budget.acquire()  # would have to wait 100s
+    with pytest.raises(usgs.BudgetExhausted):
+        budget.pause(60.0)
+    assert clock.sleeps == []
+
+
+class _RateLimited(Exception):
+    status_code = 429
+
+    def __init__(self, retry_after=None):
+        super().__init__("HTTP 429: Too many requests")
+        self.retry_after = retry_after
+
+
+def _flaky(failures, error=None):
+    state = {"calls": 0}
+
+    def getter(**kwargs):
+        state["calls"] += 1
+        if state["calls"] <= failures:
+            raise (error or _RateLimited(retry_after=5))
+        return "frame", None
+
+    return getter, state
+
+
+def test_api_call_waits_out_a_429_and_retries(reader, monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(usgs.time, "sleep", clock.sleep)
+    reader.rate_limit_retries = 3
+    getter, state = _flaky(2)
+
+    assert reader._api_call("x", getter)[0] == "frame"
+    assert state["calls"] == 3
+    assert clock.sleeps == [5, 5]
+
+
+def test_api_call_pauses_the_shared_budget_on_429(reader):
+    clock = _FakeClock()
+    reader.request_budget = _budget(100, clock)
+    reader.rate_limit_retries = 1
+    getter, _ = _flaky(1)
+
+    reader._api_call("x", getter)
+
+    assert clock.sleeps == [5.0]  # the budget slept once, for everyone
+
+
+def test_api_call_gives_up_as_fetch_error(reader, monkeypatch):
+    monkeypatch.setattr(usgs.time, "sleep", lambda s: None)
+    reader.rate_limit_retries = 1
+    getter, state = _flaky(5)
+
+    with pytest.raises(usgs.FetchError):
+        reader._api_call("x", getter)
+    assert state["calls"] == 2
+
+
+def test_api_call_does_not_wait_longer_than_max_wait(reader, monkeypatch):
+    slept = []
+    monkeypatch.setattr(usgs.time, "sleep", slept.append)
+    reader.rate_limit_retries = 3
+    reader.rate_limit_max_wait = 10.0
+    getter, state = _flaky(1, _RateLimited(retry_after=1800))
+
+    with pytest.raises(usgs.FetchError):
+        reader._api_call("x", getter)
+    assert state["calls"] == 1 and slept == []
+
+
+def test_api_call_wraps_other_errors_without_retrying(reader):
+    getter, state = _flaky(5, ValueError("bad request"))
+
+    with pytest.raises(usgs.FetchError, match="bad request"):
+        reader._api_call("x", getter)
+    assert state["calls"] == 1
+
+
+def test_failed_refresh_keeps_cached_data_and_does_not_touch_the_file(provisional_cache, monkeypatch):
+    reader, _ = provisional_cache
+
+    def _boom(*a, **k):
+        raise usgs.FetchError("HTTP 429")
+
+    monkeypatch.setattr(reader, "_fetch_data", _boom)
+    path = reader.build_db_path("11447650", "00060", "D")
+    old = time.time() - usgs.PROVISIONAL_TTL.total_seconds() - 60
+    os.utime(path, (old, old))
+
+    df = reader.read_station_data("11447650", "00060", "D", "2024-01-01", "2024-01-14")
+
+    assert len(df) == 14 and usgs.provisional_start(df) == pd.Timestamp("2024-01-10")
+    assert abs(os.path.getmtime(path) - old) < 1  # still stale: it will be retried
+
+
+def test_interactive_reads_do_not_hammer_a_failing_api(provisional_cache, monkeypatch):
+    reader, _ = provisional_cache
+    calls = []
+
+    def _boom(*a, **k):
+        calls.append(1)
+        raise usgs.FetchError("outage")
+
+    monkeypatch.setattr(reader, "_fetch_data", _boom)
+
+    for _ in range(3):
+        reader.read_station_data(
+            "11447650", "00060", "D", "2024-01-01", "2024-01-14", refresh_provisional=True
+        )
+
+    assert len(calls) == 1
+
+
+def test_build_read_raises_after_saving_the_part_that_succeeded(provisional_cache, monkeypatch):
+    reader, calls = provisional_cache
+    good = reader._fetch_data
+
+    def _fetch(site_no, param_cd, duration_code, start, end):
+        if pd.Timestamp(start) < pd.Timestamp("2024-01-01"):  # the head request
+            raise usgs.FetchError("HTTP 429")
+        return good(site_no, param_cd, duration_code, start, end)
+
+    monkeypatch.setattr(reader, "_fetch_data", _fetch)
+
+    with pytest.raises(usgs.FetchError):
+        reader.read_station_data(
+            "11447650", "00060", "D", "2023-12-25", "2024-01-14",
+            refresh_provisional=True, raise_on_error=True,
+        )
+
+    saved = reader.load_from_db("11447650", "00060", "D")
+    assert usgs.provisional_start(saved) is None  # the provisional refresh was kept

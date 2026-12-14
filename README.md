@@ -99,6 +99,25 @@ usgs_maps build-cache --state ca --refetch all          # drop cached series; re
 
 The same is available in code as `Reader.read_station_data(..., refetch=..., refresh_provisional=...)`.
 
+### Staying under the API rate limit
+
+The USGS Water Data API allows 1000 requests per hour per key, fewer than a full
+refresh needs, so a build is paced:
+
+- requests are throttled to `--max-requests-per-hour` (default 800, leaving headroom
+  for the web app; also `max_requests_per_hour` in the config or the
+  `USGS_MAX_REQUESTS_PER_HOUR` environment variable);
+- an HTTP 429 is waited out (the API's `Retry-After`, otherwise a backoff) and
+  retried, and pauses every worker;
+- series are refreshed least recently updated first;
+- after `--max-runtime-hours` (default 7, inside the job's 8 h timeout) the remaining
+  series are *deferred*: left untouched and picked up first by the next run.
+
+If the API still cannot be reached, the cached data is kept as the best available and
+the series is reported as failed (`build_status.json`, `failed_items`), so it is
+retried first next time. Interactive reads do the same and do not call the API again
+for 10 minutes. A full refresh of a large catalog therefore takes more than one run.
+
 ## Run the dashboard
 
 ```bash

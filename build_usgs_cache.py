@@ -40,10 +40,19 @@ from usgs_maps import usgs_cache_build
     help='Invalidate cached series data and fetch it again: a duration ("90D"), '
          'a start date ("2024-10-01"), or "all". Provisional data is always refreshed.',
 )
+@click.option(
+    "--max-requests-per-hour", type=int, default=None,
+    help="Cap on USGS API requests per hour (default 800; the API key allows 1000).",
+)
+@click.option(
+    "--max-runtime-hours", type=float, default=None,
+    help="Stop downloading after this many hours; the next run continues (default 7).",
+)
 @click.option("--download/--no-download", default=True, help="Download series after catalog.")
 @click.option("--dbase-dir", default="usgs_db", show_default=True, help="Cache directory.")
 @click.option("--config", "-c", default=None, help="YAML/JSON config file.")
-def main(states, bbox, params, site_types, start, end, refetch, download, dbase_dir, config):
+def main(states, bbox, params, site_types, start, end, refetch, max_requests_per_hour,
+         max_runtime_hours, download, dbase_dir, config):
     """Build the USGS NWIS cache (catalog + optional series download)."""
     logging.basicConfig(
         level=logging.INFO,
@@ -61,6 +70,8 @@ def main(states, bbox, params, site_types, start, end, refetch, download, dbase_
         download=download,
         config=config,
         refetch=refetch,
+        max_requests_per_hour=max_requests_per_hour,
+        max_runtime_hours=max_runtime_hours,
     )
 
 
