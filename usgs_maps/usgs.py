@@ -238,8 +238,9 @@ def _ignore_dataretrieval_warnings():
 #: below that, leaving headroom for the web app, which may share the key.
 DEFAULT_MAX_REQUESTS_PER_HOUR = int(os.environ.get("USGS_MAX_REQUESTS_PER_HOUR", 800))
 
-#: HTTP requests one ``get_daily`` call makes (the data and a schema lookup; a
-#: ``get_continuous`` call makes one), measured against dataretrieval 1.5.
+#: HTTP requests one call is expected to make, used to decide whether it fits in the
+#: budget (``get_daily`` also fetches a schema; measured against dataretrieval 1.5).
+#: The requests actually made are counted, see :func:`count_http_requests`.
 DAILY_CALL_REQUESTS = 2
 
 
@@ -254,9 +255,12 @@ class BudgetExhausted(FetchError):
 class RequestBudget:
     """Thread-safe sliding-window cap on API requests.
 
-    :meth:`acquire` blocks until a request may be made without exceeding
-    ``max_requests`` per ``window`` seconds, and while the budget is paused after a
-    429.  When a ``deadline`` (``clock()`` value) is set, waiting past it raises
+    Requests are counted as they are made (:meth:`record`, fed by
+    :func:`count_http_requests`), so everything counts: catalog pages, schema
+    lookups, and the library's own retries.  :meth:`reserve` waits until the
+    expected requests of a call fit under ``max_requests`` per ``window`` seconds
+    (counting calls still in flight), and while the budget is paused after a 429.
+    When a ``deadline`` (``clock()`` value) is set, waiting past it raises
     :class:`BudgetExhausted` instead, so a time-boxed build stops cleanly.
     """
 
@@ -270,6 +274,7 @@ class RequestBudget:
         self._clock = clock
         self._sleep = sleep
         self._stamps = collections.deque()
+        self._inflight = 0
         self._blocked_until = 0.0
         self._lock = threading.Lock()
 
@@ -277,31 +282,82 @@ class RequestBudget:
         if self.deadline is not None and now + wait > self.deadline:
             raise BudgetExhausted("request budget exhausted before the deadline")
 
-    def acquire(self, cost=1) -> None:
-        """Wait for, then spend, ``cost`` requests of the budget."""
-        cost = min(int(cost), self.max_requests)
+    def record(self, n=1) -> None:
+        """Count ``n`` requests that were just made."""
+        with self._lock:
+            self._stamps.extend([self._clock()] * n)
+
+    def used(self) -> int:
+        """Requests counted within the current window."""
+        with self._lock:
+            self._expire(self._clock())
+            return len(self._stamps)
+
+    def _expire(self, now):
+        while self._stamps and now - self._stamps[0] >= self.window:
+            self._stamps.popleft()
+
+    def reserve(self, expected=1) -> None:
+        """Wait until ``expected`` more requests fit, then count them as in flight.
+
+        Pair with :meth:`release` once the call is done.
+        """
+        expected = min(int(expected), self.max_requests)
         while True:
             with self._lock:
                 now = self._clock()
-                while self._stamps and now - self._stamps[0] >= self.window:
-                    self._stamps.popleft()
+                self._expire(now)
                 wait = max(0.0, self._blocked_until - now)
                 if wait == 0.0:
-                    if len(self._stamps) + cost <= self.max_requests:
-                        self._stamps.extend([now] * cost)
+                    over = len(self._stamps) + self._inflight + expected - self.max_requests
+                    if over <= 0:
+                        self._inflight += expected
                         return
-                    # the oldest requests that must leave the window to make room
-                    wait = self._stamps[len(self._stamps) + cost - self.max_requests - 1] \
-                        + self.window - now
+                    # wait for enough counted requests to leave the window; when only
+                    # in-flight calls are in the way, look again shortly
+                    wait = (
+                        self._stamps[over - 1] + self.window - now
+                        if over <= len(self._stamps) else 1.0
+                    )
                 self._check_deadline(now, wait)
             self._sleep(wait)
 
+    def release(self, expected=1) -> None:
+        with self._lock:
+            self._inflight = max(0, self._inflight - min(int(expected), self.max_requests))
+
     def pause(self, seconds) -> None:
-        """Hold every :meth:`acquire` for ``seconds`` (after the server said 429)."""
+        """Hold every :meth:`reserve` for ``seconds`` (after the server said 429)."""
         with self._lock:
             now = self._clock()
             self._check_deadline(now, seconds)
             self._blocked_until = max(self._blocked_until, now + seconds)
+
+
+@contextmanager
+def count_http_requests(budget):
+    """Count every HTTP request the API client makes into ``budget``.
+
+    ``dataretrieval`` logs each request through the ``httpx`` logger, so this sees
+    all of them, whichever call (or thread) makes them.
+    """
+    class _Counter(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("HTTP Request:"):
+                budget.record()
+
+    httpx_logger = logging.getLogger("httpx")
+    previous_level = httpx_logger.level
+    handler = _Counter()
+    httpx_logger.addHandler(handler)
+    if httpx_logger.getEffectiveLevel() > logging.INFO:
+        httpx_logger.setLevel(logging.INFO)
+    try:
+        yield budget
+    finally:
+        httpx_logger.removeHandler(handler)
+        httpx_logger.setLevel(previous_level)
+
 
 
 def _rate_limited(exc):
@@ -663,32 +719,39 @@ class Reader(param.Parameterized):
     def _api_call(self, label, func, *, cost=1, **kwargs):
         """Call a ``dataretrieval.waterdata`` getter within the request budget.
 
-        ``cost`` is the number of HTTP requests the call makes.  HTTP 429 is retried
-        (waiting out ``Retry-After``, or backing off) up to
-        :attr:`rate_limit_retries` times, holding the whole budget while waiting.
-        Any failure is raised as :class:`FetchError`.
+        ``cost`` is the number of HTTP requests the call is expected to make.  HTTP
+        429 is retried up to :attr:`rate_limit_retries` times, waiting out the API's
+        ``Retry-After`` (or backing off).  With a request budget every worker waits
+        for the window to reset, however long, until the budget's deadline
+        (:class:`BudgetExhausted`); without one a wait over :attr:`rate_limit_max_wait`
+        is not worth blocking for and fails.  Any failure is a :class:`FetchError`.
         """
+        budget = self.request_budget
         attempt = 0
         while True:
-            if self.request_budget is not None:
-                self.request_budget.acquire(cost)
+            if budget is not None:
+                budget.reserve(cost)
             try:
                 with _ignore_dataretrieval_warnings():
                     return func(**kwargs)
             except Exception as exc:
                 limited, retry_after = _rate_limited(exc)
+                wait = None
                 if limited and attempt < self.rate_limit_retries:
                     attempt += 1
                     wait = retry_after or min(60.0 * 2 ** (attempt - 1), self.rate_limit_max_wait)
-                    if wait <= self.rate_limit_max_wait:
-                        logger.warning("%s rate limited (HTTP 429); retry %d in %.0fs",
-                                       label, attempt, wait)
-                        if self.request_budget is not None:
-                            self.request_budget.pause(wait)
-                        else:
-                            time.sleep(wait)
-                        continue
-                raise FetchError(f"{label} failed: {exc}") from exc
+                    if budget is None and wait > self.rate_limit_max_wait:
+                        wait = None
+                if wait is None:
+                    raise FetchError(f"{label} failed: {exc}") from exc
+            finally:
+                if budget is not None:
+                    budget.release(cost)
+            logger.warning("%s rate limited (HTTP 429); retry %d in %.0fs", label, attempt, wait)
+            if budget is not None:
+                budget.pause(wait)
+            else:
+                time.sleep(wait)
 
     def _fetch_window(self, site_no, param_cd, duration_code, start, end) -> pd.DataFrame:
         """One Water Data API request (daily or continuous) as a ``VALUE`` frame.

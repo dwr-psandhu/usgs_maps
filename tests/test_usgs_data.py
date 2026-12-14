@@ -327,37 +327,64 @@ def _budget(max_requests, clock, **kw):
     return usgs.RequestBudget(max_requests, window=100.0, clock=clock, sleep=clock.sleep, **kw)
 
 
-def test_budget_blocks_until_the_window_frees_a_slot():
+def test_budget_waits_until_counted_requests_leave_the_window():
     clock = _FakeClock()
     budget = _budget(2, clock)
 
-    budget.acquire()
+    budget.record()
     clock.now = 30.0
-    budget.acquire()
-    budget.acquire()  # third request waits for the first to leave the window
+    budget.record()
+    budget.reserve()  # full: waits for the first request to leave the window
 
     assert clock.sleeps == [70.0]
 
 
-def test_budget_charges_the_cost_of_a_multi_request_call():
+def test_budget_counts_calls_in_flight_until_released():
     clock = _FakeClock()
     budget = _budget(4, clock)
 
-    budget.acquire(2)
-    clock.now = 10.0
-    budget.acquire(2)
-    budget.acquire(2)  # needs both of the first call's requests to leave the window
+    budget.reserve(2)
+    budget.reserve(2)
+    budget.release(2)
+    budget.reserve(2)  # fits once the first call is released, no waiting
 
-    assert clock.sleeps == [90.0]
+    assert clock.sleeps == []
 
 
-def test_daily_calls_are_charged_for_their_schema_request(reader, monkeypatch):
+def test_budget_sees_a_burst_of_actual_requests_beyond_the_expected_cost():
+    clock = _FakeClock()
+    budget = _budget(4, clock)
+
+    budget.reserve(2)
+    budget.record(3)  # the call really made 3 requests (e.g. paging)
+    budget.release(2)
+    budget.reserve(2)
+
+    assert clock.sleeps == [100.0]
+
+
+def test_http_requests_logged_by_httpx_are_counted():
+    import logging
+
+    clock = _FakeClock()
+    budget = _budget(10, clock)
+    log = logging.getLogger("httpx")
+
+    with usgs.count_http_requests(budget):
+        log.info("HTTP Request: GET https://api.waterdata.usgs.gov/x \"HTTP/1.1 200 OK\"")
+        log.info("something else")
+        log.info("HTTP Request: GET https://api.waterdata.usgs.gov/y \"HTTP/1.1 429 Too Many Requests\"")
+    log.info("HTTP Request: GET https://after.the.block \"HTTP/1.1 200 OK\"")
+
+    assert budget.used() == 2
+
+
+def test_daily_calls_expect_their_schema_request(reader, monkeypatch):
     import dataretrieval.waterdata as waterdata
 
-    spent = []
-    clock = _FakeClock()
-    budget = _budget(100, clock)
-    monkeypatch.setattr(budget, "acquire", spent.append)
+    reserved = []
+    budget = _budget(100, _FakeClock())
+    monkeypatch.setattr(budget, "reserve", reserved.append)
     reader.request_budget = budget
     frame = pd.DataFrame(columns=["time", "value"])
     monkeypatch.setattr(waterdata, "get_daily", lambda **kw: (frame, None))
@@ -366,7 +393,7 @@ def test_daily_calls_are_charged_for_their_schema_request(reader, monkeypatch):
     reader._fetch_window("11447650", "00060", "D", "2024-01-01", "2024-01-02")
     reader._fetch_window("11447650", "00060", "E", "2024-01-01", "2024-01-02")
 
-    assert spent == [usgs.DAILY_CALL_REQUESTS, 1]
+    assert reserved == [usgs.DAILY_CALL_REQUESTS, 1]
 
 
 def test_budget_pause_holds_back_every_request():
@@ -374,7 +401,7 @@ def test_budget_pause_holds_back_every_request():
     budget = _budget(10, clock)
 
     budget.pause(45.0)
-    budget.acquire()
+    budget.reserve()
 
     assert clock.sleeps == [45.0]
 
@@ -382,10 +409,10 @@ def test_budget_pause_holds_back_every_request():
 def test_budget_raises_instead_of_waiting_past_the_deadline():
     clock = _FakeClock()
     budget = _budget(1, clock, deadline=50.0)
-    budget.acquire()
+    budget.record()
 
     with pytest.raises(usgs.BudgetExhausted):
-        budget.acquire()  # would have to wait 100s
+        budget.reserve()  # would have to wait 100s
     with pytest.raises(usgs.BudgetExhausted):
         budget.pause(60.0)
     assert clock.sleeps == []
@@ -431,6 +458,39 @@ def test_api_call_pauses_the_shared_budget_on_429(reader):
     reader._api_call("x", getter)
 
     assert clock.sleeps == [5.0]  # the budget slept once, for everyone
+
+
+def test_api_call_under_a_budget_waits_out_a_long_retry_after(reader):
+    clock = _FakeClock()
+    reader.request_budget = _budget(100, clock)
+    reader.rate_limit_retries = 1
+    reader.rate_limit_max_wait = 10.0  # ignored under a budget: the window must reset
+    getter, state = _flaky(1, _RateLimited(retry_after=1800))
+
+    assert reader._api_call("x", getter)[0] == "frame"
+    assert state["calls"] == 2 and clock.sleeps == [1800.0]
+
+
+def test_api_call_under_a_budget_defers_when_the_reset_is_past_the_deadline(reader):
+    clock = _FakeClock()
+    reader.request_budget = _budget(100, clock, deadline=600.0)
+    reader.rate_limit_retries = 1
+    getter, _ = _flaky(1, _RateLimited(retry_after=1800))
+
+    with pytest.raises(usgs.BudgetExhausted):
+        reader._api_call("x", getter)
+
+
+def test_api_call_releases_its_reservation_even_when_it_fails(reader):
+    clock = _FakeClock()
+    reader.request_budget = _budget(1, clock)
+    getter, _ = _flaky(5, ValueError("bad request"))
+
+    with pytest.raises(usgs.FetchError):
+        reader._api_call("x", getter)
+    reader.request_budget.reserve()  # would block forever if the slot leaked
+
+    assert clock.sleeps == []
 
 
 def test_api_call_gives_up_as_fetch_error(reader, monkeypatch):

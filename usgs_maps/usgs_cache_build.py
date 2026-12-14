@@ -117,6 +117,17 @@ def _cache_mtime(reader, row):
         return 0.0
 
 
+def _make_budget(max_requests_per_hour, max_runtime_hours):
+    """A request budget whose deadline is ``max_runtime_hours`` from now (``None``: no limit)."""
+    return usgs.RequestBudget(
+        max_requests_per_hour or usgs.DEFAULT_MAX_REQUESTS_PER_HOUR,
+        deadline=(
+            None if not max_runtime_hours
+            else time.monotonic() + max_runtime_hours * 3600
+        ),
+    )
+
+
 def download_all_series(
     reader,
     catalog,
@@ -126,6 +137,7 @@ def download_all_series(
     refetch=None,
     max_requests_per_hour=None,
     max_runtime_hours=DEFAULT_MAX_RUNTIME_HOURS,
+    request_budget=None,
 ):
     """Download every catalog series into the Parquet cache (gap-filling).
 
@@ -134,12 +146,14 @@ def download_all_series(
     invalidates part of every cached series: a duration (``"90D"``), a start date,
     or ``"all"``.
 
-    The work is spread to stay under the API rate limit: requests are throttled to
-    *max_requests_per_hour* (default :data:`usgs.DEFAULT_MAX_REQUESTS_PER_HOUR`),
-    429 responses are waited out and retried, and series are processed least
-    recently updated first.  After *max_runtime_hours* the remaining series are
-    *deferred* -- left as they are, to be picked up first by the next run.  A series
-    whose API requests fail keeps its cached data and counts as failed.
+    The work is spread to stay under the API rate limit: every HTTP request is
+    counted, new work waits while the last hour holds *max_requests_per_hour*
+    (default :data:`usgs.DEFAULT_MAX_REQUESTS_PER_HOUR`), 429 responses are waited
+    out and retried, and series are processed least recently updated first.  After
+    *max_runtime_hours* the remaining series are *deferred* -- left as they are, to
+    be picked up first by the next run.  A series whose API requests fail keeps its
+    cached data and counts as failed.  Pass *request_budget* to share a budget
+    (and its deadline) with earlier steps of the same build.
 
     Returns ``{"ok", "failed", "failed_items", "deferred"}``; *heartbeat* (if given)
     is called after each series so a build lock stays fresh.
@@ -151,13 +165,8 @@ def download_all_series(
         # Default to two years of history when not specified.
         start = (pd.Timestamp(end) - pd.DateOffset(years=2)).strftime("%Y-%m-%d")
 
-    reader.request_budget = usgs.RequestBudget(
-        max_requests_per_hour or usgs.DEFAULT_MAX_REQUESTS_PER_HOUR,
-        deadline=(
-            None if not max_runtime_hours
-            else time.monotonic() + max_runtime_hours * 3600
-        ),
-    )
+    budget = request_budget or _make_budget(max_requests_per_hour, max_runtime_hours)
+    reader.request_budget = budget
     reader.rate_limit_retries = BUILD_RATE_LIMIT_RETRIES
     reader.rate_limit_max_wait = BUILD_RATE_LIMIT_MAX_WAIT
 
@@ -186,7 +195,7 @@ def download_all_series(
     max_workers = 4
     rows = [row for _, row in catalog.iterrows()]
     rows.sort(key=lambda row: _cache_mtime(reader, row))  # stalest first (stable)
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with usgs.count_http_requests(budget), ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(_download, row) for row in rows]
         progress = tqdm.tqdm(
             as_completed(futures),
@@ -269,7 +278,11 @@ def run_build(
     built = {}
 
     def build(heartbeat):
-        built["catalog"] = build_catalog(reader, state_cds, bbox, param_cds, site_types)
+        # One budget for the whole build, so the catalog refresh's requests (hundreds
+        # for a state) count against the hourly limit before the series download starts.
+        budget = _make_budget(max_requests_per_hour, max_runtime_hours)
+        with usgs.count_http_requests(budget):
+            built["catalog"] = build_catalog(reader, state_cds, bbox, param_cds, site_types)
         heartbeat()
         if not download:
             return {}
@@ -280,8 +293,7 @@ def run_build(
             end,
             heartbeat,
             refetch=refetch,
-            max_requests_per_hour=max_requests_per_hour,
-            max_runtime_hours=max_runtime_hours,
+            request_budget=budget,
         )
 
     build_job.run_locked_build(dbase_dir, build, name="usgs")
