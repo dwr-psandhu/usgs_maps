@@ -577,3 +577,46 @@ def test_build_read_raises_after_saving_the_part_that_succeeded(provisional_cach
 
     saved = reader.load_from_db("11447650", "00060", "D")
     assert usgs.provisional_start(saved) is None  # the provisional refresh was kept
+
+
+def test_series_without_data_leave_a_marker_file_so_builds_rotate(reader, monkeypatch):
+    monkeypatch.setattr(reader, "_fetch_data", lambda *a, **k: usgs._empty_series())
+
+    out = reader.read_station_data("1", "00060", "D", "2024-01-01", "2024-01-05")
+
+    assert len(out) == 0
+    marker = reader.load_from_db("1", "00060", "D")
+    assert len(marker) == 0 and isinstance(marker.index, pd.DatetimeIndex)
+    assert os.path.exists(reader.build_db_path("1", "00060", "D"))
+
+
+def test_a_failed_fetch_leaves_no_marker(reader, monkeypatch):
+    def _boom(*a, **k):
+        raise usgs.FetchError("HTTP 429")
+
+    monkeypatch.setattr(reader, "_fetch_data", _boom)
+
+    reader.read_station_data("1", "00060", "D", "2024-01-01", "2024-01-05")
+
+    assert not os.path.exists(reader.build_db_path("1", "00060", "D"))  # retried first next time
+
+
+def test_rows_cached_before_approval_was_stored_are_backfilled(reader, monkeypatch):
+    now = pd.Timestamp.now().normalize()
+    idx = pd.date_range(now - pd.Timedelta("20D"), now - pd.Timedelta("1D"), freq="D")
+    approval = [None] * 15 + ["A"] * 5  # old rows unknown, then newer rows from a tail fill
+    reader.save_to_db(_series(idx, 1.0, approval), "1", "00060", "D")
+    calls = []
+
+    def _fetch_data(site_no, param_cd, duration_code, start, end):
+        calls.append(pd.Timestamp(start))
+        return _series(pd.date_range(start, end, freq="D"), 2.0, "A")
+
+    monkeypatch.setattr(reader, "_fetch_data", _fetch_data)
+
+    df = reader.read_station_data(
+        "1", "00060", "D", idx[0], idx[-1], refresh_provisional=True
+    )
+
+    assert calls[0] == idx[0]
+    assert df["APPROVAL"].notna().all()

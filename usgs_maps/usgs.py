@@ -96,6 +96,18 @@ def _empty_series() -> pd.DataFrame:
     return pd.DataFrame(columns=SERIES_COLUMNS)
 
 
+def _empty_cache_frame() -> pd.DataFrame:
+    """A typed zero-row frame that can be stored as a "checked, no data" marker."""
+    return pd.DataFrame(
+        {
+            "VALUE": pd.Series(dtype="float64"),
+            "APPROVAL": pd.Series(dtype="object"),
+            "LAST_MODIFIED": pd.Series(dtype="datetime64[ns]"),
+        },
+        index=pd.DatetimeIndex([], name="datetime"),
+    )
+
+
 def _approval_codes(status) -> list:
     """Map ``approval_status`` strings to ``"A"``/``"P"`` (``None`` when unknown)."""
     return [
@@ -887,6 +899,10 @@ class Reader(param.Parameterized):
             if "APPROVAL" not in df.columns:
                 starts.append(max(df.index.min(), pd.Timestamp.now() - LEGACY_BACKFILL))
             else:
+                recent = df.index >= pd.Timestamp.now() - LEGACY_BACKFILL
+                unknown = df.index[recent & df["APPROVAL"].isna().to_numpy()]
+                if len(unknown):  # rows cached before approval was stored
+                    starts.append(unknown.min())
                 prov = provisional_start(df)
                 if prov is not None:
                     starts.append(min(prov, df.index.max() - PROVISIONAL_MARGIN))
@@ -989,6 +1005,11 @@ class Reader(param.Parameterized):
             else:
                 df = self._fetch_data(site_no, param_cd, duration_code, start, end)
                 needs_saving = len(df) > 0
+                if not needs_saving and previous is None:
+                    # An empty marker file records that the series was checked, so
+                    # builds (stalest first) don't re-check series without data ahead
+                    # of everything else on every run.
+                    self.save_to_db(_empty_cache_frame(), site_no, param_cd, duration_code)
         except FetchError as exc:
             error = exc
         if (df is None or len(df) == 0) and previous is not None:
