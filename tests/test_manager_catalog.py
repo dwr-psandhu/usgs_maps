@@ -188,6 +188,45 @@ def test_provisional_part_is_drawn_with_reduced_alpha(
     assert any(col.split("@{")[1].split("}")[0] in columns for col in tooltip_cols if "@{" in col)
 
 
+def test_provisional_toggle_off_draws_one_plain_curve(fake_catalog, reader, monkeypatch):
+    from bokeh.models import GlyphRenderer
+
+    _provisional_reader(reader, monkeypatch)
+    mgr = USGSDataUIManager(fake_catalog, reader)
+    mgr.show_provisional = False
+    mgr.time_range = (pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-03"))
+    sel = mgr.data_catalog.to_dataframe().reset_index().query("duration_code == 'E'").iloc[:1]
+    row = sel.iloc[0]
+    ref = mgr.get_data_reference(row)
+    data = ref.getData(time_range=mgr.time_range)
+    assert PROVISIONAL_ATTR in data.attrs  # the data still carries it; only the drawing changes
+
+    layout = mgr._make_plot_action().render(sel, [(row, ref, data)], mgr)
+
+    fig = hv.render(layout)
+    lines = [r for r in fig.select({"type": GlyphRenderer}) if hasattr(r.glyph, "line_alpha")]
+    assert len(lines) == 1
+    assert lines[0].glyph.line_alpha == 1.0 and "provisional" not in lines[0].name
+    assert len(lines[0].data_source.data["Time"]) == len(data)  # the whole series, no split
+
+
+def test_provisional_toggle_is_in_the_plot_tab_and_persisted(fake_catalog, catalog_reader):
+    mgr = USGSDataUIManager(fake_catalog, catalog_reader)
+
+    plot_tab = mgr.get_widgets()["Plot"]
+
+    def _widgets(obj):
+        found = [obj] if hasattr(obj, "value") else []
+        for child in getattr(obj, "objects", []):
+            found += _widgets(child)
+        return found
+
+    assert any(w.name == "Distinguish provisional data" for w in _widgets(plot_tab))
+    assert mgr.show_provisional is True  # on by default
+    assert mgr._URL_PARAM_MAP["show_provisional"] == "sp"
+    assert "show_provisional" not in USGSDataUIManager.__mro__[1]._URL_PARAM_MAP  # USGS only
+
+
 def test_fully_approved_curve_is_a_single_opaque_curve(fake_catalog, data_reader):
     mgr = USGSDataUIManager(fake_catalog, data_reader)
     mgr.time_range = (pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-03"))

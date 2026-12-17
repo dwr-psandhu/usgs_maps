@@ -20,6 +20,7 @@ import warnings
 
 import pandas as pd
 import holoviews as hv
+import panel as pn
 import param
 
 from holoviews import opts
@@ -311,6 +312,33 @@ class USGSDataUIManager(TimeSeriesDataUIManager):
         default=False,
         doc="Apply cosine-Lanczos tidal filter to data before plotting.",
     )
+    show_provisional = param.Boolean(
+        default=True,
+        label="Distinguish provisional data",
+        doc="Draw USGS provisional (not yet approved) data lighter than approved data. "
+            "When off, each series is a single curve whether provisional or not.",
+    )
+
+    _URL_PARAM_MAP = {**TimeSeriesDataUIManager._URL_PARAM_MAP, "show_provisional": "sp"}
+
+    def get_widgets(self):
+        tabs = super().get_widgets()
+        plot_tab = tabs.get("Plot")
+        if plot_tab is not None:
+            plot_tab.append(
+                pn.Row(
+                    pn.widgets.Checkbox.from_param(
+                        self.param.show_provisional,
+                        name="Distinguish provisional data",
+                        margin=(6, 3, 1, 0),
+                    ),
+                    pn.widgets.TooltipIcon(
+                        value="Draw provisional (not yet USGS-approved) data lighter "
+                              "than approved data. Turn off for one curve per series."
+                    ),
+                )
+            )
+        return tabs
 
     def __init__(self, dfcat, reader, **kwargs):
         """
@@ -520,7 +548,7 @@ class USGSDataUIManager(TimeSeriesDataUIManager):
         title = f'{r["param_name"]} @ {r["site_no"]} ({r["duration"]}/{r.get("station_nm", "")})'
         df_plot = df.iloc[:, [0]].copy()
         df_plot.index.name = "Time"
-        prov_start = df.attrs.get(PROVISIONAL_ATTR)
+        prov_start = df.attrs.get(PROVISIONAL_ATTR) if self.show_provisional else None
         if prov_start is None:
             crv = hv.Curve(df_plot, label=crvlabel).redim(value=crvlabel)
         else:
