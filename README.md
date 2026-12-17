@@ -81,7 +81,7 @@ refetch: 90D                       # optional: see "Provisional data" below
 USGS data for recent periods is *provisional* and is revised, then approved, later.
 The cache stores `VALUE`, `APPROVAL` (`A` approved / `P` provisional) and
 `LAST_MODIFIED` for every sample. Plots draw the provisional part of a series with
-alpha 0.7 (legend entry "... (provisional)") and the approved part opaque.
+alpha 0.45 (legend entry "... (provisional)") and the approved part opaque.
 
 Cached provisional rows are fetched again and replaced so the cache follows USGS
 revisions: every `build-cache` run does it, and a read of a cache file older than 12

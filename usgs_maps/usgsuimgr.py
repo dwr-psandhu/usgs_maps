@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 #: ``DataFrame.attrs`` key holding the start of the trailing provisional run.
 PROVISIONAL_ATTR = "provisional_start"
 #: Provisional (not yet USGS-approved) data is drawn with this line/marker alpha.
-PROVISIONAL_ALPHA = 0.7
+PROVISIONAL_ALPHA = 0.45
 _PROVISIONAL_COL = "provisional"
 
 __all__ = [
